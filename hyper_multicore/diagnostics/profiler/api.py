@@ -18,6 +18,7 @@ from __future__ import annotations
 
 __all__ = ["TorchMegaKernelProfiler", "mega_kernel_profile"]
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
@@ -166,6 +167,19 @@ class _ProfileCall(DiagnosticCall):
         self.finished = True
 
 
+class _SkippedWaveCall(DiagnosticCall):
+    """Record an ordinary launch's place in a sparse capture window."""
+
+    def __init__(self, arguments: LaunchArguments, complete: Callable[[], None]) -> None:
+        super().__init__(arguments)
+        self._record = complete
+
+    def complete(self) -> None:
+        if not self.finished:
+            self._record()
+            super().complete()
+
+
 class TorchMegaKernelProfiler:
     """Standalone schedule-driven MegaKernel internal profiler for Torch."""
 
@@ -205,7 +219,7 @@ class TorchMegaKernelProfiler:
         self._raw_invocations: list[_RawInvocation] = []
         self._last_trace: dict[str, Any] | None = None
         self._window_index = 0
-        self._skipped_wave_calls: dict[str, int] = {}
+        self._skipped_invocations: list[dict[str, Any]] = []
 
     @property
     def granularity(self) -> Literal["task", "wave"]:
@@ -243,7 +257,7 @@ class TorchMegaKernelProfiler:
             self._release_profile_buffer_pool()
             _deactivate_session(self)
             self._profile_runtimes.clear()
-            self._skipped_wave_calls.clear()
+            self._skipped_invocations.clear()
             self._entered = False
 
     def step(self) -> None:
@@ -305,17 +319,22 @@ class TorchMegaKernelProfiler:
         if not self.is_capture_enabled():
             return DiagnosticCall(context.ordinary_arguments())
         if self._granularity == "wave" and "wave" not in (context.runtime.spec.profile_record_floors or {}):
-            if self._action is not DiagnosticAction.WARMUP:
-                kernel = context.runtime.kernel_name
-                self._skipped_wave_calls[kernel] = self._skipped_wave_calls.get(kernel, 0) + 1
-            return DiagnosticCall(context.ordinary_arguments())
+            arguments = context.ordinary_arguments()
+            if self._action is DiagnosticAction.WARMUP:
+                return DiagnosticCall(arguments)
+            runtime = context.runtime
+            skipped = {
+                "invocationId": self._next_invocation_id, "step": self._step, "direction": context.direction,
+                "kernelName": runtime.kernel_name, "rank": runtime.rank, "deviceId": runtime.device_id,
+            }
+            self._next_invocation_id += 1
+            return _SkippedWaveCall(arguments, lambda: self._skipped_invocations.append(skipped))
         runtime = self._profile_runtimes.get(context.runtime)
         if runtime is None:
             runtime = _PreparedProfileRuntime(context.runtime, granularity=self._granularity)
             self._profile_runtimes[context.runtime] = runtime
         call = self.acquire_call(runtime, context.fallback_event_counters, context.direction)
-        if self._detailed_task_names:
-            call.capture_trace_annotation = context.capture_trace_annotation
+        call.capture_trace_annotation = context.capture_trace_annotation
         tags = getattr(context, "tags", None)
         if tags is not None:
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in tags.items()):
@@ -465,9 +484,9 @@ class TorchMegaKernelProfiler:
         if self._action is DiagnosticAction.WARMUP:
             self._drain(keep=False)
             return
-        if self._pending or self._raw_invocations or self._skipped_wave_calls:
+        if self._pending or self._raw_invocations or self._skipped_invocations:
             self._drain(keep=True)
-            if self._raw_invocations or self._skipped_wave_calls:
+            if self._raw_invocations or self._skipped_invocations:
                 self._finalize_window()
 
     def _finalize_window(self) -> None:
@@ -475,11 +494,12 @@ class TorchMegaKernelProfiler:
             self._last_trace = self._build_trace(self._raw_invocations)
             info = self._last_trace["megaKernelCycleTrace"]
             info["granularity"] = self._granularity
-            if self._skipped_wave_calls:
-                info["unsupportedWaveCalls"] = dict(self._skipped_wave_calls)
+            if self._skipped_invocations:
+                info["skippedInvocations"] = sorted(self._skipped_invocations, key=lambda item: item["invocationId"])
+                info["unsupportedWaveCalls"] = dict(Counter(item["kernelName"] for item in self._skipped_invocations))
         finally:
             self._raw_invocations.clear()
-            self._skipped_wave_calls.clear()
+            self._skipped_invocations.clear()
         self._window_index += 1
         if self._on_trace_ready is not None:
             self._on_trace_ready(self)

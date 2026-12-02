@@ -71,7 +71,7 @@ plan：只创建 normal RuntimeConfig image
 | 配置 | 准备时机 | 关键内容 |
 |---|---|---|
 | normal | plan 构造 | diagnostic_mode=0；普通 task/queue 数据 |
-| profiler 私有配置 | 首次选中 WARMUP/RECORD/RECORD_AND_SAVE | diagnostic_mode=1；trace ID、owner 与每核容量 |
+| profiler 私有配置 | 首次选中 WARMUP/RECORD/RECORD_AND_SAVE | diagnostic_mode=1 或 3；trace ID、owner 与每核容量 |
 | L1 dump 私有配置 | 每次选中 L1 调用 | diagnostic_mode=2；不使用 profiler 的 trace ID/容量 |
 
 `prepare_mega_kernel_diagnostics()` 保存完整 Host 配置并创建一个普通 image，
@@ -130,7 +130,7 @@ Python `RuntimeConfigC` 与 AscendC `RuntimeHeader` 必须保持 64 Byte 固定�
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `diagnostic_mode` | `uint32` | 0=普通/L0，1=profiling，2=L1 dump |
+| `diagnostic_mode` | `uint32` | 0=普通/L0，1=Task profiling，2=L1 dump，3=稀疏 Wave profiling |
 | `aic_profile_record_capacity` | `uint32` | 每个 AIC worker 的 record 容量 |
 | `aiv_profile_record_capacity` | `uint32` | 每个 AIV worker 的 record 容量 |
 

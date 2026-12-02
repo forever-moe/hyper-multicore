@@ -94,9 +94,9 @@ def read_token_wave_packets(scratch, descriptor: bytes, experts: int) -> list[tu
 def token_wave_profile_records(descriptor: bytes, local_experts: int) -> dict[str, tuple[int, int]]:
     """Bound records before launching the runtime-dependent wave schedule."""
     _, _, compute_rows, base_m, tiles, *_ = _WAVE_PLAN.unpack(descriptor)
-    # Each physical M block has at most one N block per AIC. A detailed
-    # trace can therefore record two Cube blocks per 512-row tile and stage.
+    # A Cube lane can record one wait per row Wave or expert task. Each AIV0
+    # can record two sets of wait, compute and publication, plus the GMM1 credit.
     return {
         'wave': (2 * (tiles + local_experts), 4 * tiles),
-        'task': (2 * (tiles * (compute_rows // base_m) + local_experts), 4 * tiles),
+        'task': (2 * (tiles * (compute_rows // base_m + 1) + 2 * local_experts), 7 * tiles),
     }

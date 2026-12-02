@@ -111,11 +111,13 @@ def _transfer_profile_tiles(args, transport, spec, expert_starts):
     return tuple(range(first, last + 1))
 
 
-def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packets, row_ends, transport):
+def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packets, row_ends, transport,
+                               resolve_task_index):
     """Add exact Wave membership and row-tile labels to a completed invocation."""
     events = [event for event in trace['traceEvents'] if event['ph'] == 'X']
     if not events:
         return
+    detailed = trace['megaKernelCycleTrace']['detailedTaskNames']
     names = {}
     tiles_by_wave = {}
     waves_by_tile = {}
@@ -143,12 +145,13 @@ def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packet
             base = names[wave] if wave is not None else stage
             if wave is not None:
                 args['wave_id'] = wave
-            args['task_number'] = tile + 1
-            event['name'] = f'{base}_FIX_task{tile + 1}'
+            if detailed:
+                event['name'] = f'{base}_FIX_task{tile + 1}'
             tiles = (tile,)
         elif 'wave_id' in args:
             wave = args['wave_id']
-            event['name'] = names[wave]
+            if detailed:
+                event['name'] = names[wave]
             tiles = tiles_by_wave[wave]
         elif 'schedule_index' in args:
             local_expert = experts_by_schedule[args.pop('schedule_index')]
@@ -156,28 +159,33 @@ def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packet
             index = local_expert * spec.num_cube_cores + args['block_id']
             args.update(task_id=args.pop('task_template_id') + index, owner_id=expert,
                         stage_task_index=index, task_number=index + 1)
-            event['name'] = f'Expert{expert}_{stage}_task{index + 1}'
+            if detailed:
+                event['name'] = f'Expert{expert}_{stage}_task{index + 1}'
         elif 'tile_id' in args:
             tiles = (args['tile_id'],)
         elif stage in quant_stages:
             tiles = (args['stage_task_index'],)
+            index = resolve_task_index(args['task_id'])
+            args.update(stage_task_index=index, task_number=index + 1)
         elif stage in transport:
             tiles = _transfer_profile_tiles(args, transport[stage], spec, expert_starts)
         if tiles:
             args['tile_ids'] = list(tiles)
             if len(tiles) == 1:
                 args['tile_id'] = tiles[0]
-            event['name'] += ''.join(f'_tile_{tile}' for tile in tiles)
+            if detailed:
+                event['name'] += ''.join(f'_tile_{tile}' for tile in tiles)
 
 
 def _capture_token_wave_annotation(granularity, *, spec, quant_stages, wave_stages, descriptor, scratch,
-                                   group_list, routes):
+                                   group_list, routes, resolve_task_index):
     """Snapshot only per-invocation metadata and release Device tensors at the drain."""
     packets = read_token_wave_packets(scratch, descriptor, spec.local_experts) if granularity == 'wave' else ()
     transport = {stage: (offsets.cpu().tolist(), sizes.cpu().tolist(), split)
                  for stage, (offsets, sizes, split) in routes.items()}
     return partial(_annotate_token_wave_trace, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
-                   packets=packets, row_ends=[0, *group_list.cpu().tolist()], transport=transport)
+                   packets=packets, row_ends=[0, *group_list.cpu().tolist()], transport=transport,
+                   resolve_task_index=resolve_task_index)
 
 
 def _token_wave_annotation_capture(buffers, host, spec, direction):
@@ -195,7 +203,8 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
         transport[operator_diagnostic_name(op)] = (buffers[positions[offset_slot]], buffers[positions[3]], op.split_value)
     return partial(_capture_token_wave_annotation, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
                    descriptor=host.wave_descriptor, scratch=buffers[-1],
-                   group_list=buffers[graph.get_op(first).param_positions[2]], routes=transport)
+                   group_list=buffers[graph.get_op(first).param_positions[2]], routes=transport,
+                   resolve_task_index=lambda task_id: int(host.config.all_tasks[task_id].task_index))
 
 
 def profile_mx_launch(buffers: Sequence[Any], runtime: Any, events: Any, spec: Any,

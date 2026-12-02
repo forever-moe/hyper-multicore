@@ -61,7 +61,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #else
     state.Init(false);
     RunWaveVector(state);
-    if (sparse) recorder.Flush();
+    if (trace_ != nullptr) recorder.Flush();
     // The vector's drained ring already joins the paired Cube before publication.
     CompleteDeviceReads(handshake);
 #endif
@@ -133,13 +133,21 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     return trace_ == nullptr ? 0 : (sparse_trace_ ? trace_->Stamp() : trace_->Now());
   }
 
+  __aicore__ inline bool TaskTracing() const { return trace_ != nullptr && !sparse_trace_; }
+
+  __aicore__ inline void RecordTaskInterval(uint32_t task, uint32_t index, uint64_t start, uint64_t end,
+                                           uint32_t stage) {
+    if (stage == PROFILE_DESC_INVALID_ID) stage = getTaskProfileDescId(runtimeConfigPtr, task);
+    const uint32_t owner = getTaskProfileOwnerId(runtimeConfigPtr, task);
+    if (sparse_trace_) trace_->RecordSparse(stage, task, index, owner, start, end);
+    else trace_->Record(stage, task, index, owner, start, end);
+  }
+
   __aicore__ inline void TraceTask(uint32_t task, uint32_t index, uint64_t start,
                                   uint32_t stage = PROFILE_DESC_INVALID_ID) {
     if (trace_ == nullptr) return;
-    if (stage == PROFILE_DESC_INVALID_ID) stage = getTaskProfileDescId(runtimeConfigPtr, task);
-    const uint32_t owner = getTaskProfileOwnerId(runtimeConfigPtr, task);
-    if (sparse_trace_) trace_->RecordSparse(stage, task, index, owner, start, trace_->Stamp());
-    else trace_->Record(stage, task, index, owner, start, trace_->Now());
+    const uint64_t end = sparse_trace_ ? trace_->Stamp() : trace_->Now();
+    RecordTaskInterval(task, index, start, end, stage);
   }
 
   __aicore__ inline uint32_t WaveColumns(uint32_t first_task, uint32_t base_m) {
@@ -233,7 +241,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   template <class Batch>
   __aicore__ inline bool RunRowWave(WaveState &state, const MulticoreMx::MxGmmRowBinding &binding,
                                    const WavePacket &wave, const TokenTile *tiles, uint32_t first, FixRing &ring,
-                                   uint32_t &start_lane, Batch *batch) {
+                                   uint32_t &start_lane, Batch *batch, uint64_t &idle_start, uint64_t ready_at) {
     bool active = false;
     for (uint32_t i = 0; i < wave.size; ++i) {
       const uint32_t group = wave.groups[i];
@@ -243,10 +251,15 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       for (uint32_t logical = lane; logical < blocks; logical += core_num) {
         const uint64_t start = sparse_trace_ ? 0 : TraceStart();
         const uint32_t column = RunCubeTile(binding, tile, logical, batch);
-        if (trace_ != nullptr && !sparse_trace_) {
+        if (TaskTracing()) {
           // A 512-row tile has at most two M blocks. Keep the template task ID.
           const uint32_t block = logical / binding.columns;
-          TraceTask(first + tile.expert * core_num + column, (group << 1) | block, start, CYCLE_TRACE_TILE_BLOCK);
+          const uint32_t id = first + tile.expert * core_num + column;
+          TraceTask(id, (group << 1) | block, start, CYCLE_TRACE_TILE_BLOCK);
+          if (idle_start != 0) {
+            RecordTaskInterval(id, group, idle_start, ready_at, CYCLE_TRACE_TILE_READY_WAIT);
+            idle_start = 0;
+          }
         }
         ring.Submit(group);
         active = true;
@@ -289,15 +302,19 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     WaveReadyCursor cursors[4]{};
     uint32_t published = 0;
     uint32_t start_lane = 0;
+    uint64_t idle_start = 0;
     for (uint32_t ordinal = 0;; ++ordinal) {
       if (worker_id_ == 0 && ordinal == published) {
         for (uint32_t attempt = 0;; ++attempt) {
           const uint32_t window = attempt % 8 == 7 ? kVectorReadyWindow : kCubeReadyWindow;
           if (PublishWave(state, published, remaining, preferred, cursors, window, true)) break;
+          if (TaskTracing() && idle_start == 0) idle_start = trace_->Stamp();
         }
       }
+      if (TaskTracing() && idle_start == 0 && !state.WavePublished(ordinal)) idle_start = trace_->Stamp();
       const auto wave = state.ReadWave(ordinal);
       if (wave.size == UINT32_MAX) break;
+      const uint64_t ready_at = idle_start != 0 ? trace_->Stamp() : 0;
       // Keep one row wave visible while AIC0 participates in the current one.
       if (worker_id_ == 0 && remaining != 0)
         PublishWave(state, published, remaining, preferred, cursors, kCubeReadyWindow, false);
@@ -305,60 +322,69 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(0);
       AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(0);
       const uint32_t stage = wave.stage;
-      const uint64_t wave_start = sparse_trace_ ? trace_->Stamp() : 0;
-      uint64_t wave_end = 0;
-      bool active = false;
       if (stage >= 2) {
         TaskDesc task;
         const uint32_t id = tasks[stage] + wave.groups[0] * core_num + worker_id_;
         LoadWaveGmmTask(id, task);
-        const uint64_t start = sparse_trace_ ? 0 : TraceStart();
+        const uint64_t start = TraceStart();
         MulticoreMx::ExecuteMxGmmTask(task, input_list, launch);
         if (!sparse_trace_) TraceTask(id, task.task_index, start);
         AscendC::PipeBarrier<PIPE_ALL>();
-        if (sparse_trace_) wave_end = trace_->Stamp();
-        active = true;
+        if (sparse_trace_)
+          trace_->RecordSparse(CYCLE_TRACE_EXPERT_TASK_COMPLETE, id, task.task_index, task.profile_owner_id, start,
+                               trace_->Stamp());
+        if (idle_start != 0) {
+          RecordTaskInterval(id, task.task_index, idle_start, ready_at, CYCLE_TRACE_READY_QUEUE_WAIT);
+          idle_start = 0;
+        }
       } else {
+        const uint64_t wave_start = sparse_trace_ ? trace_->Stamp() : 0;
+        uint64_t wave_end = 0;
+        bool active;
         auto &ring = stage == 0 ? first_ring : last_ring;
         TokenTile tiles[MulticoreMx::MX_TOKEN_WAVE_GROUPS];
         if (BindWaveTiles(state, wave, tiles)) {
           AscendC::TPipe pipe;
           Batch batch;
-          active = RunRowWave(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, &batch);
+          active = RunRowWave(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, &batch,
+                              idle_start, ready_at);
           if (sparse_trace_) wave_end = trace_->Stamp();
         } else {
-          active = RunRowWave<Batch>(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, nullptr);
+          active = RunRowWave<Batch>(state, bindings[stage], wave, tiles, tasks[stage], ring, start_lane, nullptr,
+                                     idle_start, ready_at);
           if (sparse_trace_) wave_end = trace_->Stamp();
         }
+        if (active && sparse_trace_)
+          trace_->RecordSparse(CYCLE_TRACE_WAVE_SUBMIT, tasks[stage], ordinal, wave.size, wave_start, wave_end);
       }
-      if (active && sparse_trace_)
-        trace_->RecordSparse(stage < 2 ? CYCLE_TRACE_WAVE_SUBMIT : CYCLE_TRACE_WAVE_COMPLETE,
-                             tasks[stage], ordinal, wave.size,
-                             wave_start, wave_end);
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     first_ring.Finish();
     last_ring.Finish();
   }
 #else
-  __aicore__ inline bool TryQuantize(WaveState &state, WaveReadyCursor &cursor, QuantInput input) {
+  __aicore__ inline bool TryQuantize(WaveState &state, WaveReadyCursor &cursor, QuantInput input,
+                                    uint64_t &idle_start) {
     const uint32_t remaining = state.tiles - cursor.head;
     const uint32_t width = remaining < kVectorReadyWindow ? remaining : kVectorReadyWindow;
     if (width == 0) return false;
     const uint32_t ready = state.ReadyQuantInputs(cursor.head, width, input) & ~cursor.issued;
     if (ready == 0) return false;
+    const uint64_t ready_at = idle_start != 0 ? trace_->Stamp() : 0;
     const uint32_t offset = __builtin_ctz(ready);
     const uint32_t id = cursor.head + offset;
     const bool activation = input == QuantInput::FIRST_GMM;
     const uint32_t task = activation ? state.plan.activation_task : state.plan.quant_task;
-    QuantizeWave(state, task, id, state.Tile(id), activation ? TileEvent::ACTIVATION : TileEvent::QUANT);
+    QuantizeWave(state, task, id, state.Tile(id), activation ? TileEvent::ACTIVATION : TileEvent::QUANT,
+                 idle_start, ready_at);
+    idle_start = 0;
     cursor.Mark(offset);
     cursor.Advance();
     return true;
   }
 
   __aicore__ inline void QuantizeWave(WaveState &state, uint32_t first, uint32_t id,
-                                     TokenTile tile, TileEvent done) {
+                                     TokenTile tile, TileEvent done, uint64_t idle_start, uint64_t ready_at) {
     TaskDesc task;
     const uint32_t task_id = first + tile.expert * core_num + worker_id_ / 2;
     LoadTaskDescriptor(task_id, task);
@@ -368,21 +394,26 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     if (task.task_type != type) AscendC::Trap();
     if (grad) CheckWaveOperands<4, 4>(task);
     else CheckWaveOperands<3, 4>(task);
+    if (idle_start != 0) RecordTaskInterval(task_id, id, idle_start, ready_at, CYCLE_TRACE_TILE_READY_WAIT);
     const uint64_t start = TraceStart();
     MulticoreMx::ExecuteMxQuantTask(task, input_list, Launch(), tile.rows.begin - tile.expert_start,
                                    tile.rows.end - tile.rows.begin);
-    TraceTask(task_id, id, start);
+    TraceTask(task_id, id, start, CYCLE_TRACE_TILE_QUANT);
     AscendC::PipeBarrier<PIPE_ALL>();
+    const uint64_t trigger_start = TaskTracing() ? trace_->Stamp() : 0;
     state.Credit(id, done);
+    if (trigger_start != 0) TraceTask(task_id, id, trigger_start, CYCLE_TRACE_TILE_TRIGGER);
   }
 
   __aicore__ inline void RunWaveMath(WaveState &state, FixRing &ring) {
     WaveReadyCursor quant;
     WaveReadyCursor activation;
+    uint64_t idle_start = 0;
     while (quant.head < state.tiles || activation.head < state.tiles) {
       ring.Poll();
-      if (!TryQuantize(state, activation, QuantInput::FIRST_GMM))
-        TryQuantize(state, quant, QuantInput::DISPATCH);
+      if (!TryQuantize(state, activation, QuantInput::FIRST_GMM, idle_start) &&
+          !TryQuantize(state, quant, QuantInput::DISPATCH, idle_start) && TaskTracing() && idle_start == 0)
+        idle_start = trace_->Stamp();
     }
   }
 
@@ -413,16 +444,19 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       payload = LocalTransferRows(slice, rows);
       overlap = IntersectingPartitions(rows, state.plan.compute_rows, payload);
     }
-    if (!slice.pull) {
+    if (!slice.pull && overlap.begin < overlap.end) {
+      const uint64_t wait_start = TaskTracing() ? trace_->Stamp() : 0;
       for (uint32_t slot = overlap.begin; slot < overlap.end; ++slot) {
         const auto blocks = WaveBlocks(state, RowPartition(rows, state.plan.compute_rows, slot), columns);
         while (state.Read(first + slot, TileEvent::LAST_GMM) < blocks) ring.Poll();
       }
+      if (wait_start != 0) TraceTask(id, task.task_index, wait_start, PROFILE_DESC_WAIT_DEPENDENCY);
     }
     const uint64_t start = TraceStart();
     MulticoreMoE::ExecuteTransfer<bfloat16_t>(task, input_list, slice, input_list[EVENT_IDX]);
     if (!sparse_trace_ || slice.count > 0) TraceTask(id, task.task_index, start);
-    if (slice.pull) {
+    if (slice.pull && overlap.begin < overlap.end) {
+      const uint64_t trigger_start = TaskTracing() ? trace_->Stamp() : 0;
       for (uint32_t slot = overlap.begin; slot < overlap.end; ++slot) {
         const auto tile = RowPartition(rows, state.plan.compute_rows, slot);
         const uint32_t tile_id = first + slot;
@@ -430,6 +464,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         if (state.Credit(tile_id, TileEvent::GET_ROWS, count) + count == tile.end - tile.begin)
           state.MarkQuantInputReady(tile_id, QuantInput::DISPATCH);
       }
+      if (trigger_start != 0) TraceTask(id, task.task_index, trigger_start, PROFILE_DESC_TRIGGER_EVENT);
     }
   }
 
@@ -441,7 +476,13 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
       TaskDesc task;
       LoadTaskDescriptor(id, task);
       if (task.task_type == TaskType::TASK_TERMINATE) {
-        while (!IsQueuedTaskReady(id)) ring.Poll();
+        if (!IsQueuedTaskReady(id)) {
+          const uint64_t wait_start = TaskTracing() ? trace_->Stamp() : 0;
+          do {
+            ring.Poll();
+          } while (!IsQueuedTaskReady(id));
+          if (wait_start != 0) TraceTask(id, task.task_index, wait_start, PROFILE_DESC_WAIT_DEPENDENCY);
+        }
       } else {
         if ((task.task_type != TaskType::TASK_SHMEM_GET_MEM && task.task_type != TaskType::TASK_SHMEM_PUT_MEM_SIGNAL) ||
             task.num_inputs != 4 || task.num_outputs != 1)
@@ -455,8 +496,8 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
     const bool math = (worker_id_ % 2) == 0;
     const uint32_t columns = WaveColumns(math ? state.plan.first_gmm_task : state.plan.last_gmm_task,
                                          state.plan.base_m);
-    FixRing ring(state, math ? WaveStage::FIRST_GMM : WaveStage::LAST_GMM, worker_id_ / 2,
-                 sparse_trace_ ? trace_ : nullptr, columns);
+    FixRing ring(state, math ? WaveStage::FIRST_GMM : WaveStage::LAST_GMM, worker_id_ / 2, trace_, columns,
+                 sparse_trace_);
     if (math) RunWaveMath(state, ring);
     else RunWaveCommunication(state, ring, columns);
     ring.Drain();

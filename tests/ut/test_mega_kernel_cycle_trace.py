@@ -87,6 +87,7 @@ def _parse(
     buffer: bytes, *, detailed_task_names: bool = False, aiv_capacity: int = _AIV_CAPACITY,
     cube_slot_count: int = CUBE_SLOT_COUNT,
     wave_capture: bool = False,
+    resolve_task_descriptor=None,
 ) -> dict:
     return _parse_cycle_buffer(
         buffer,
@@ -102,6 +103,7 @@ def _parse(
             task_stage_names={9: "GMM1"},
             cube_slot_count=cube_slot_count,
             wave_capture=wave_capture,
+            resolve_task_descriptor=resolve_task_descriptor,
         ),
         aic_record_capacity=_AIC_CAPACITY,
         aiv_record_capacity=aiv_capacity,
@@ -148,6 +150,45 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
             self.assertEqual(event["args"]["task_template_id"], 9)
             self.assertEqual(event["args"]["schedule_index"], 2)
             self.assertNotIn("wave_id", event["args"])
+
+    def test_row_records_keep_graph_task_identity_and_baseline_event_kinds(self):
+        for desc, expected_desc, stage, name in (
+            (0x10023, GRAPH_STAGE_DESC_BASE, "GMM1", "GMM1"),
+            (0x10025, GRAPH_STAGE_DESC_BASE, "GMM1", "GMM1"),
+            (0x10026, 0x10008, "GMM1", "ReadyQueueWait"),
+            (0x10027, 0x10007, "GMM1", "GMM1_TriggerEvent"),
+            (0x10024, GRAPH_STAGE_DESC_BASE, "GMM1", "GMM1"),
+        ):
+            with self.subTest(desc=desc):
+                resolver = lambda task_id: (18, GRAPH_STAGE_DESC_BASE)
+                raw = _profile_buffer(desc_id=desc, owner_id=4)
+                short, detailed = (next(event for event in _parse(
+                    raw, detailed_task_names=verbose, resolve_task_descriptor=resolver,
+                )["traceEvents"] if event["ph"] == "X") for verbose in (False, True))
+                self.assertEqual(short["name"], name)
+                self.assertEqual(short["args"], detailed["args"])
+                args = short["args"]
+                self.assertEqual((args["task_stage"], args["task_id"], args["stage_task_index"],
+                                  args["task_number"], args["desc_id"]), (stage, 9, 18, 19, expected_desc))
+                if desc == 0x10024:
+                    self.assertEqual(args["end_kind"], "complete")
+                    self.assertNotIn("tile_id", args)
+                    self.assertEqual(detailed["name"], "Expert4_GMM1_task19")
+                else:
+                    tile = 1 if desc == TILE_BLOCK_DESC else 2
+                    self.assertEqual(args["tile_id"], tile)
+                    self.assertEqual(detailed["name"], f"Expert4_{name}_task{tile + 1}")
+
+    def test_fix_publication_is_a_tile_event_without_a_cube_task_id(self):
+        raw = _profile_buffer(desc_id=0x10028)
+        short, detailed = (next(event for event in _parse(raw, detailed_task_names=verbose)["traceEvents"]
+                                if event["ph"] == "X") for verbose in (False, True))
+        self.assertEqual(short["name"], "GMM1_TriggerEvent")
+        self.assertEqual(detailed["name"], "GMM1_TriggerEvent_task3")
+        self.assertEqual(short["args"], detailed["args"])
+        args = short["args"]
+        self.assertEqual((args["desc_id"], args["tile_id"], args["end_kind"]), (0x10007, 2, "publish"))
+        self.assertNotIn("task_id", args)
 
     def test_empty_wave_capture_uses_worker_entry_cycle(self):
         buffer = _profile_buffer()

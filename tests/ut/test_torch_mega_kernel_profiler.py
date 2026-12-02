@@ -227,12 +227,18 @@ def test_annotation_failures_keep_base_trace_at_pending_limit():
 
 def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     ordinary = LaunchArguments(object(), None, None, None)
-    runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert")
-    context = SimpleNamespace(runtime=runtime, ordinary_arguments=lambda: ordinary)
+    runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert",
+                              rank=2, device_id=7)
+    context = SimpleNamespace(runtime=runtime, direction="forward", ordinary_arguments=lambda: ordinary)
     with torch_profiler.mega_kernel_profile(granularity="wave") as profiler:
-        assert profiler.prepare_call(context).runtime_config is ordinary.runtime_config
+        with profiler.prepare_call(context) as call:
+            assert call.runtime_config is ordinary.runtime_config
+        profiler.prepare_call(context).cancel()
     result = profiler.export_chrome_trace(tmp_path / "trace.json")
     assert result["megaKernelCycleTrace"]["unsupportedWaveCalls"] == {"WholeExpert": 1}
+    assert result["megaKernelCycleTrace"]["skippedInvocations"] == [{
+        "invocationId": 0, "step": 0, "direction": "forward", "kernelName": "WholeExpert", "rank": 2, "deviceId": 7,
+    }]
     assert result["traceEvents"] == []
 
     accumulator = torch_profiler._TraceAccumulator(0)

@@ -26,8 +26,13 @@ namespace MulticoreRuntime {
 constexpr uint32_t CYCLE_TRACE_RESERVED_WORDS = 9;
 constexpr uint32_t CYCLE_TRACE_WAVE_SUBMIT = 0x10020;
 constexpr uint32_t CYCLE_TRACE_TILE_FIX = 0x10021;
-constexpr uint32_t CYCLE_TRACE_WAVE_COMPLETE = 0x10022;
 constexpr uint32_t CYCLE_TRACE_TILE_BLOCK = 0x10023;
+constexpr uint32_t CYCLE_TRACE_EXPERT_TASK_COMPLETE = 0x10024;
+constexpr uint32_t CYCLE_TRACE_TILE_QUANT = 0x10025;
+constexpr uint32_t CYCLE_TRACE_TILE_READY_WAIT = 0x10026;
+constexpr uint32_t CYCLE_TRACE_TILE_TRIGGER = 0x10027;
+constexpr uint32_t CYCLE_TRACE_TILE_FIX_TRIGGER = 0x10028;
+constexpr uint32_t CYCLE_TRACE_READY_QUEUE_WAIT = 0x10008;
 
 struct CycleTraceCoreHeader {
   uint64_t entryCycle;

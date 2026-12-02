@@ -113,10 +113,20 @@ kernel、direction、rank、device、时间锚点及记录数。记录丢失或�
 wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。时间线按 AIC、AIV 的物理核号排列。
 Token Wave 的 AIV0 和 AIV1 分别对应物理偶数核和奇数核。AIV 在观察到 Tile 的最后一个
 FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、dW 完成和 AIV 观察到写回。
+Wave 记录的 `tile_ids` 是整个 Wave 的成员。同一 AIC 的执行区间可能只覆盖其中一部分。
+FIX 打点记录 AIV 观测时刻。就绪信用发布在打点前，后继任务可以先于该标记出现。
 稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
-在 `wave` 窗口中，这些调用正常计算，采集摘要 `unsupportedWaveCalls` 列出跳过的 kernel。
-使用与源码配套的原生制品时，Token Wave 的逐 task 记录保留专家模板 `task_id`，用 `tile_id` 和
-`m_block_in_tile` 区分实际 Cube 行块。
+轨道上的第一条事件表示最早录到的业务事件。核进入采集的时刻可在事件详情中查看
+`core_entry_cycle`。外层合并对同一次调用的所有轨道加上同一个时间偏移。
+在 `wave` 窗口中，这些调用正常计算。摘要 `unsupportedWaveCalls` 统计跳过的 kernel，
+`skippedInvocations` 保留对应的调用位置。零记录调用也保留在摘要中。合并外层 Trace 时，两类调用均
+占据匹配位置。仅保存了跳过次数而无法确定位置的旧采集，或无法按顺序匹配的多流采集，会报告歧义。
+
+Token Wave 的逐 task 采集在实际等待依赖、等待下一项就绪任务和发布本地行信用时，分别记录
+`WaitDependency`、`ReadyQueueWait` 和 `TriggerEvent`。AIV 收到最后一份 FIX 信用时发布 Tile
+就绪，记录包含 `tile_id`。Cube 行计算和量化保留原描述符字段。
+使用 `tile_id` 和 `m_block_in_tile` 区分实际行块。对行流水，详细标签的 `taskN` 是一基行任务编号，
+详情中的 `task_number` 则是描述符的阶段内编号。定位字段在详细命名开关两侧一致。
 
 开启详细命名后，两种粒度都可在同一 Rank、同一次调用内用 `_tile_6(_|$)` 搜索 Tile 6。
 逐 task 的 Cube 记录显示 `Expert14_Up_task7_tile_6`，稀疏 Wave 显示 `Up_wave4_tile_5_tile_6`，

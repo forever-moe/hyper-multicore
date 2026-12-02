@@ -138,7 +138,7 @@ int main(int, char **argv) {
     plan = runtime.wave_descriptor
     descriptor.write_bytes(plan)
     assert token_wave_profile_records(plan, spec.local_experts) == {
-        'wave': (628, 1228), 'task': (1242, 1228),
+        'wave': (628, 1228), 'task': (1870, 2149),
     }
     binary = tmp_path / 'contract'
     subprocess.run(['g++', '-std=c++17', '-I', str(header.parent), str(source), '-o', str(binary)], check=True)
@@ -205,7 +205,7 @@ def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first
 
     for wave in (False, True):
         entries = [event('Expert5_Dispatch_task9', 'Dispatch', stage_task_index=8),
-                   event(f'Expert5_{quant}_task1', quant, stage_task_index=0),
+                   event(f'Expert5_{quant}_task1', quant, stage_task_index=0, task_id=1),
                    event('Expert5_Combine_task9', 'Combine', stage_task_index=8)]
         if wave:
             entries.extend([
@@ -224,16 +224,21 @@ def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first
         annotate = _capture_token_wave_annotation(
             'wave' if wave else 'task', spec=spec, quant_stages=(quant,), wave_stages=(first, last),
             descriptor=descriptor, scratch=torch.frombuffer(scratch, dtype=torch.uint8),
-            group_list=group_list, routes=routes,
+            group_list=group_list, routes=routes, resolve_task_index=lambda task_id: 33,
         )
-        annotate({'traceEvents': entries})
+        short = [{**item, 'args': dict(item['args'])} for item in entries]
+        annotate({'traceEvents': short, 'megaKernelCycleTrace': {'detailedTaskNames': False}})
+        annotate({'traceEvents': entries, 'megaKernelCycleTrace': {'detailedTaskNames': True}})
+        assert [item['args'] for item in short] == [item['args'] for item in entries]
+        assert entries[1]['args']['stage_task_index'] == 33 and entries[1]['args']['tile_id'] == 0
         assert [item['name'] for item in entries] == [
             'Expert5_Dispatch_task9_tile_0_tile_1', f'Expert5_{quant}_task1_tile_0',
             'Expert5_Combine_task9_tile_0_tile_1', *expected,
         ]
         if wave:
             fix = entries[4]['args']
-            assert (fix['wave_id'], fix['task_number'], fix['tile_ids']) == (0, 2, [1])
+            assert (fix['wave_id'], fix['tile_ids']) == (0, [1])
+            assert 'task_number' not in fix
             if direction == 'backward':
                 dw = entries[-1]['args']
                 assert (dw['task_id'], dw['owner_id'], dw['task_number']) == (135, 5, 36)
