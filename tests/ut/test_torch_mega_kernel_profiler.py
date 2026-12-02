@@ -32,7 +32,6 @@ from hyper_multicore.diagnostics.common.session import _reset_active_session_for
 from hyper_multicore.diagnostics import DiagnosticAction, schedule
 from hyper_multicore.diagnostics.profiler import api as torch_profiler
 from hyper_multicore.diagnostics.profiler.cycle_trace import _thread_metadata_events
-from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import token_wave_track
 from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchArguments
 from hyper_multicore.diagnostics.common.session import _get_active_session
 from hyper_multicore.torch import ops as multicore_adapter
@@ -239,14 +238,14 @@ def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     accumulator = torch_profiler._TraceAccumulator(0)
     for workers in (((1, 0), (2, 5)), ((1, 1), (2, 0), (2, 1), (2, 5))):
         records = [dict(core_type=core, block_id=block) for core, block in workers]
-        events = _thread_metadata_events(0, 0, "TokenWave", records, profile_track=token_wave_track)
+        events = _thread_metadata_events(0, 0, "TokenWave", records)
         accumulator._append_events(events, None, 0)  # Metadata needs no invocation context.
     names = {event["tid"]: event["args"]["name"] for event in accumulator.trace_events
              if event["name"] == "thread_name"}
     order = {names[event["tid"]]: event["args"]["sort_index"] for event in accumulator.trace_events
              if event["name"] == "thread_sort_index"}
     assert len(set(order.values())) == len(order)
-    assert sorted(order, key=order.get) == ["AIC/0", "AIC/1", "AIV0/0", "AIV1/0", "AIV1/2"]
+    assert sorted(order, key=order.get) == ["AIC/0", "AIC/1", "AIV/0", "AIV/1", "AIV/5"]
 
 
 class _FakeNpu:

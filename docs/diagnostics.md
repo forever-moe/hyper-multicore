@@ -110,8 +110,8 @@ kernel、direction、rank、device、时间锚点及记录数。记录丢失或�
 `max_pending_calls` 可以减少待回读 buffer 的占用，但会更频繁地同步；它不能修复 dropped records。
 
 启用 `policy="token_wave"` 的 MXFP8 MegaMoE 支持 `granularity="wave"`。每个活跃 AIC 对每个
-wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。独立导出的时间线按 AIC、AIV0 和 AIV1
-分轨。AIV 在观察到 Tile 的最后一个
+wave 记录一个提交区间，使用 `wave_id` 和 `group_count`。时间线按 AIC、AIV 的物理核号排列。
+Token Wave 的 AIV0 和 AIV1 分别对应物理偶数核和奇数核。AIV 在观察到 Tile 的最后一个
 FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、dW 完成和 AIV 观察到写回。
 稀疏档记录实际传输的分片，在 worker 结束时发布记录。整专家和其他路径使用 `granularity="task"`。
 在 `wave` 窗口中，这些调用正常计算，采集摘要 `unsupportedWaveCalls` 列出跳过的 kernel。
@@ -121,7 +121,7 @@ FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、d
 开启详细命名后，两种粒度都可在同一 Rank、同一次调用内用 `_tile_6(_|$)` 搜索 Tile 6。
 逐 task 的 Cube 记录显示 `Expert14_Up_task7_tile_6`，稀疏 Wave 显示 `Up_wave4_tile_5_tile_6`，
 对应的 FIX 完成点显示 `Up_wave4_FIX_task7_tile_6`。实际覆盖多个 Tile 的通信和 Wave 记录逐个追加
-`_tile_N`。权重梯度按专家归约，Wave 标签使用专家编号，例如 `Expert14_Dw1_wave87`。
+`_tile_N`。权重梯度按专家归约，两种粒度都用整专家 task 标签，例如 `Expert14_Dw1_task4`。
 详细标签使用调用完成后回读的路由元数据和 Wave 成员表生成。
 
 ```python

@@ -84,13 +84,6 @@ def mx_profile_capture_enabled() -> bool:
     return True
 
 
-def token_wave_track(core_type: int, block_id: int) -> tuple[str, int]:
-    """Place Cube lanes before the two Vector workers paired with each Cube."""
-    if core_type == 1:
-        return f"AIC/{block_id}", block_id
-    return f"AIV{block_id % 2}/{block_id // 2}", (1 + block_id % 2) * 32 + block_id // 2
-
-
 def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     """Create the profiler binding for this native graph."""
     return prepare_mega_kernel_diagnostics(
@@ -100,7 +93,6 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
         vector_worker_stride=1,
         profile_record_floors=token_wave_profile_records(host.wave_descriptor, spec.local_experts)
         if host.wave_descriptor else None,
-        profile_track=token_wave_track if host.wave_descriptor else None,
     )
 
 
@@ -127,16 +119,16 @@ def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packet
     names = {}
     tiles_by_wave = {}
     waves_by_tile = {}
+    experts_by_schedule = {}
     for wave_id, (stage, members) in enumerate(packets):
-        name = f'{wave_stages[stage]}_wave{wave_id}'
         if stage < 2:
+            name = wave_stages[stage]
+            names[wave_id] = f'{name}_wave{wave_id}'
             tiles_by_wave[wave_id] = members
             for tile in members:
-                waves_by_tile[wave_stages[stage], tile] = wave_id
+                waves_by_tile[name, tile] = wave_id
         else:
-            expert = spec.rank_id * spec.local_experts + members[0]
-            name = f'Expert{expert}_{name}'
-        names[wave_id] = name
+            experts_by_schedule[wave_id] = members[0]
 
     tile_counts = [(end - start + spec.compute_split - 1) // spec.compute_split
                    for start, end in zip(row_ends, row_ends[1:])]
@@ -157,7 +149,14 @@ def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packet
         elif 'wave_id' in args:
             wave = args['wave_id']
             event['name'] = names[wave]
-            tiles = tiles_by_wave.get(wave, ())
+            tiles = tiles_by_wave[wave]
+        elif 'schedule_index' in args:
+            local_expert = experts_by_schedule[args.pop('schedule_index')]
+            expert = spec.rank_id * spec.local_experts + local_expert
+            index = local_expert * spec.num_cube_cores + args['block_id']
+            args.update(task_id=args.pop('task_template_id') + index, owner_id=expert,
+                        stage_task_index=index, task_number=index + 1)
+            event['name'] = f'Expert{expert}_{stage}_task{index + 1}'
         elif 'tile_id' in args:
             tiles = (args['tile_id'],)
         elif stage in quant_stages:
@@ -188,8 +187,6 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
                                       else ('quant_dy', 'swiglu_grad_quant', 'da', 'dx'))
     quant_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in (quant, activation))
     wave_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in (first, last))
-    if direction == 'backward':
-        wave_stages += tuple(operator_diagnostic_name(graph.get_op(op)) for op in ('dw2', 'dw1'))
     transport = {}
     # A Pull reads its local destination. A Combine writes from its local source.
     for role, offset_slot in (('dispatch', 0), ('combine', 2)):

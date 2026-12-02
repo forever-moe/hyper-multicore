@@ -18,7 +18,7 @@ from __future__ import annotations
 
 __all__ = []
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 import struct
@@ -56,7 +56,7 @@ TASK_TYPE_DESC_BASE = 0x20000
 GRAPH_STAGE_DESC_BASE = 0x30000
 WAVE_SUBMIT_DESC = 0x10020
 WAVE_FIX_DESC = 0x10021
-WAVE_COMPLETE_DESC = 0x10022
+EXPERT_COMPLETE_DESC = 0x10022
 TILE_BLOCK_DESC = 0x10023
 # GetSystemCycle uses the fixed system counter, not the variable AI Core clock.
 _SYSTEM_COUNTER_FREQUENCY_MHZ = {
@@ -163,7 +163,6 @@ class _CycleTraceConfig:
     soc_name: str
     task_stage_names: Mapping[int, str] | None = None
     wave_capture: bool = False
-    profile_track: Callable[[int, int], tuple[str, int]] | None = None
     cube_slot_count: int = CUBE_SLOT_COUNT
 
 
@@ -394,7 +393,6 @@ class _PreparedProfileRuntime:
         )
         self._layout = _configure_profile_layout(runtime_config, self._metadata)
         self._wave_capture = granularity == "wave"
-        self._profile_track = runtime.spec.profile_track if self._wave_capture else None
         floors = runtime.spec.profile_record_floors or {}
         if granularity in floors:
             aic, aiv = floors[granularity]
@@ -486,7 +484,6 @@ class _PreparedProfileRuntime:
                 soc_name=soc_name,
                 task_stage_names=self._metadata.task_stage_names,
                 wave_capture=self._wave_capture,
-                profile_track=self._profile_track,
                 cube_slot_count=self._layout.cube_slot_count,
             ),
             aic_record_capacity=self._layout.aic_record_capacity,
@@ -767,8 +764,6 @@ def _thread_metadata_events(
     device_id: int,
     kernel_name: str,
     raw_records: list[dict[str, int]],
-    *,
-    profile_track: Callable[[int, int], tuple[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build process and thread metadata for all cores that emitted records."""
     trace_events = [
@@ -780,14 +775,9 @@ def _thread_metadata_events(
             "args": {"name": f"{kernel_name} rank {rank} device {device_id}"},
         }
     ]
-    used_threads = {(record["core_type"], record["block_id"]) for record in raw_records}
-    tracks = []
+    used_threads = sorted({(record["core_type"], record["block_id"]) for record in raw_records})
     for core_type, block_id in used_threads:
         thread_id = _thread_id(core_type, block_id)
-        name, sort_index = (profile_track(core_type, block_id) if profile_track else
-                            (f"{CORE_TYPE_NAMES[core_type]}/{block_id}", thread_id))
-        tracks.append((sort_index, thread_id, name))
-    for sort_index, thread_id, name in sorted(tracks):
         trace_events.extend(
             [
                 {
@@ -795,14 +785,14 @@ def _thread_metadata_events(
                     "ph": "M",
                     "pid": rank,
                     "tid": thread_id,
-                    "args": {"name": name},
+                    "args": {"name": f"{CORE_TYPE_NAMES[core_type]}/{block_id}"},
                 },
                 {
                     "name": "thread_sort_index",
                     "ph": "M",
                     "pid": rank,
                     "tid": thread_id,
-                    "args": {"sort_index": sort_index},
+                    "args": {"sort_index": thread_id},
                 },
             ]
         )
@@ -852,17 +842,19 @@ def _duration_trace_event(
     )
     if desc_id == TILE_BLOCK_DESC:
         args.update(tile_id=stage_index, m_block_in_tile=m_block)
-    elif desc_id in (WAVE_SUBMIT_DESC, WAVE_FIX_DESC, WAVE_COMPLETE_DESC):
+    elif desc_id in (WAVE_SUBMIT_DESC, WAVE_FIX_DESC, EXPERT_COMPLETE_DESC):
         stage = task_stage_names.get(task_id, "Compute")
         for key in ("task_id", "stage_task_index", "task_number", "owner_id"):
             args.pop(key, None)
-        if desc_id != WAVE_FIX_DESC:
-            args.update(wave_id=stage_index, group_count=record["owner_id"],
-                        end_kind="submit" if desc_id == WAVE_SUBMIT_DESC else "complete")
+        if desc_id == WAVE_SUBMIT_DESC:
+            args.update(wave_id=stage_index, group_count=record["owner_id"], end_kind="submit")
             name = f"{stage}_wave{stage_index}" if detailed_task_names else f"{stage} wave"
-        else:
+        elif desc_id == WAVE_FIX_DESC:
             args.update(tile_id=stage_index, end_kind="fix_observed")
             name = f"{stage}_FIX_task{stage_index + 1}_tile_{stage_index}" if detailed_task_names else f"{stage} FIX"
+        else:
+            args.update(schedule_index=stage_index, task_template_id=task_id, end_kind="complete")
+            name = stage
     return {
         "name": name,
         "cat": "MegaKernelInternal",
@@ -912,8 +904,7 @@ def _parse_cycle_buffer(
         min(active_entry_cycles) if active_entry_cycles else min(record["start_cycle"] for record in raw_records)
     )
     resolved_device_id = config.rank if config.device_id is None else config.device_id
-    trace_events = _thread_metadata_events(config.rank, resolved_device_id, config.kernel_name, raw_records,
-                                           profile_track=config.profile_track)
+    trace_events = _thread_metadata_events(config.rank, resolved_device_id, config.kernel_name, raw_records)
     for record in sorted(
         raw_records,
         key=lambda item: (item["start_cycle"], item["core_type"], item["block_id"]),

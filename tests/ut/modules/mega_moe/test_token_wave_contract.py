@@ -184,7 +184,7 @@ def test_token_wave_builds_ep64_queues_with_shared_aiv_owners(monkeypatch):
 def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first, last, quant):
     """Match exact Wave membership and a transfer spanning two Tiles after an empty expert."""
     expert_count = 2
-    spec = SimpleNamespace(local_experts=expert_count, rank_id=2, local_num_tokens=1024,
+    spec = SimpleNamespace(local_experts=expert_count, rank_id=2, local_num_tokens=1024, num_cube_cores=32,
                            hidden_size=64, compute_split=split)
     descriptor = serialize_token_wave_plan(receive_capacity=split + 80, local_experts=expert_count,
                                            compute_split=split, stage_tasks=(0, 1, 2, 3))
@@ -216,13 +216,13 @@ def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first
             expected = [f'{first}_wave0_tile_0_tile_1', f'{first}_wave0_FIX_task2_tile_1',
                         f'{last}_wave1_tile_0_tile_1']
             if direction == 'backward':
-                entries.append(event('Dw2 wave', 'Dw2', wave_id=2))
-                expected.append('Expert5_Dw2_wave2')
+                entries.append(event('Dw2', 'Dw2', schedule_index=2, task_template_id=100, block_id=3))
+                expected.append('Expert5_Dw2_task36')
         else:
             entries.append(event(f'Expert5_{first}_task2', first, tile_id=1, m_block_in_tile=split // 256 - 1))
             expected = [f'Expert5_{first}_task2_tile_1']
         annotate = _capture_token_wave_annotation(
-            'wave' if wave else 'task', spec=spec, quant_stages=(quant,), wave_stages=(first, last, 'Dw2'),
+            'wave' if wave else 'task', spec=spec, quant_stages=(quant,), wave_stages=(first, last),
             descriptor=descriptor, scratch=torch.frombuffer(scratch, dtype=torch.uint8),
             group_list=group_list, routes=routes,
         )
@@ -234,3 +234,7 @@ def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first
         if wave:
             fix = entries[4]['args']
             assert (fix['wave_id'], fix['task_number'], fix['tile_ids']) == (0, 2, [1])
+            if direction == 'backward':
+                dw = entries[-1]['args']
+                assert (dw['task_id'], dw['owner_id'], dw['task_number']) == (135, 5, 36)
+                assert 'wave_id' not in dw and 'tile_ids' not in dw

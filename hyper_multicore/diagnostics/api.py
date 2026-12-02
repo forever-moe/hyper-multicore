@@ -90,7 +90,6 @@ def prepare_mega_kernel_diagnostics(
     execution_mode: str = "event_driven", vector_worker_stride: int = 2,
     graph_adapter: Callable[[Any, RuntimeConfigC], ComputeGraph] | None = None,
     profile_record_floors: Mapping[str, tuple[int, int]] | None = None,
-    profile_track: Callable[[int, int], tuple[str, int]] | None = None,
 ) -> MegaKernelDiagnostics:
     """Prepare only normal execution storage and defer all diagnostic graph work.
 
@@ -114,7 +113,6 @@ def prepare_mega_kernel_diagnostics(
             and the caller's graph must remain unchanged.
         profile_record_floors: Minimum AIC and AIV counts by capture granularity.
             The "wave" entry also declares support for sparse capture.
-        profile_track: Optional name and stable order for a core type and block ID.
 
     Returns:
         Adapter used by any MegaKernel; dynamic view resolvers remain dump-owned.
@@ -144,7 +142,7 @@ def prepare_mega_kernel_diagnostics(
     runtime = PreparedDiagnosticRuntime(
         graph, runtime_config, DiagnosticSpec(
             kernel_name, owner_label, owner_resolver, owner_context,
-            execution_mode, vector_worker_stride, graph_adapter, profile_record_floors, profile_track,
+            execution_mode, vector_worker_stride, graph_adapter, profile_record_floors,
         ),
         parameter_count=parameter_count, tensor_factory=tensor_factory, rank=rank, device_id=device_id,
     )
