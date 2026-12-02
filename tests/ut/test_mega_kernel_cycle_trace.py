@@ -121,12 +121,14 @@ class TestMegaKernelCycleTrace(unittest.TestCase):
         submit[offset:] = fix[offset:]
         trace = _parse(submit, detailed_task_names=True, wave_capture=True, profile_track=token_wave_track)
         events = {event["name"]: event["args"] for event in trace["traceEvents"] if event["ph"] == "X"}
-        self.assertEqual(events["GMM1 wave"]["wave_id"], 2)
-        self.assertEqual(events["GMM1 wave"]["group_count"], 3)
-        self.assertEqual(events["GMM1 wave"]["end_kind"], "submit")
-        self.assertNotIn("task_id", events["GMM1 wave"])
-        self.assertEqual(events["GMM1 FIX"]["tile_id"], 2)
-        self.assertEqual(events["GMM1 FIX"]["end_kind"], "fix_observed")
+        self.assertEqual(events["GMM1_wave2"]["wave_id"], 2)
+        self.assertEqual(events["GMM1_wave2"]["group_count"], 3)
+        self.assertEqual(events["GMM1_wave2"]["end_kind"], "submit")
+        self.assertNotIn("task_id", events["GMM1_wave2"])
+        self.assertEqual(events["GMM1_FIX_task3_tile_2"]["tile_id"], 2)
+        self.assertEqual(events["GMM1_FIX_task3_tile_2"]["end_kind"], "fix_observed")
+        short = _parse(submit, wave_capture=True)["traceEvents"]
+        self.assertEqual({event["name"] for event in short if event["ph"] == "X"}, {"GMM1 wave", "GMM1 FIX"})
         names = {event["args"]["name"] for event in trace["traceEvents"] if event["name"] == "thread_name"}
         self.assertEqual(names, {"AIC/0", "AIV1/2"})
 

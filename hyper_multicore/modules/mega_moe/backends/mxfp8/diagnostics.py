@@ -5,12 +5,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
+from itertools import accumulate
 from typing import Any, Callable, Sequence
 
 from hyper_multicore.diagnostics.api import prepare_mega_kernel_diagnostics
+from hyper_multicore.diagnostics.common.graph import operator_diagnostic_name
 from hyper_multicore.diagnostics.common.session import _get_active_session
 
-from .token_wave import token_wave_profile_records
+from .token_wave import read_token_wave_packets, token_wave_profile_records
 
 _SCOPE = ContextVar('mx_profile_scope', default=None)
 
@@ -101,12 +104,111 @@ def prepare_mx_diagnostics(host: Any, spec: Any, device: Any) -> Any:
     )
 
 
+def _transfer_profile_tiles(args, transport, spec, expert_starts):
+    """Resolve the same expert-local intersection as the transfer worker."""
+    offsets, sizes, split = transport
+    fragments = (spec.local_num_tokens + split - 1) // split
+    route, slot = divmod(args['stage_task_index'], fragments)
+    rows = min(split, sizes[route] // spec.hidden_size - slot * split)
+    if rows <= 0:
+        return ()
+    row_start, tile_start = expert_starts[route % spec.local_experts]
+    offset = offsets[route] // spec.hidden_size + slot * split - row_start
+    first = tile_start + offset // spec.compute_split
+    last = tile_start + (offset + rows - 1) // spec.compute_split
+    return tuple(range(first, last + 1))
+
+
+def _annotate_token_wave_trace(trace, *, spec, quant_stages, wave_stages, packets, row_ends, transport):
+    """Add exact Wave membership and row-tile labels to a completed invocation."""
+    events = [event for event in trace['traceEvents'] if event['ph'] == 'X']
+    if not events:
+        return
+    names = {}
+    tiles_by_wave = {}
+    waves_by_tile = {}
+    for wave_id, (stage, members) in enumerate(packets):
+        name = f'{wave_stages[stage]}_wave{wave_id}'
+        if stage < 2:
+            tiles_by_wave[wave_id] = members
+            for tile in members:
+                waves_by_tile[wave_stages[stage], tile] = wave_id
+        else:
+            expert = spec.rank_id * spec.local_experts + members[0]
+            name = f'Expert{expert}_{name}'
+        names[wave_id] = name
+
+    tile_counts = [(end - start + spec.compute_split - 1) // spec.compute_split
+                   for start, end in zip(row_ends, row_ends[1:])]
+    expert_starts = tuple(zip(row_ends, accumulate(tile_counts, initial=0)))
+    for event in events:
+        args = event['args']
+        stage = args.get('task_stage')
+        tiles = ()
+        if args.get('end_kind') == 'fix_observed':
+            tile = args['tile_id']
+            wave = waves_by_tile.get((stage, tile))
+            base = names[wave] if wave is not None else stage
+            if wave is not None:
+                args['wave_id'] = wave
+            args['task_number'] = tile + 1
+            event['name'] = f'{base}_FIX_task{tile + 1}'
+            tiles = (tile,)
+        elif 'wave_id' in args:
+            wave = args['wave_id']
+            event['name'] = names[wave]
+            tiles = tiles_by_wave.get(wave, ())
+        elif 'tile_id' in args:
+            tiles = (args['tile_id'],)
+        elif stage in quant_stages:
+            tiles = (args['stage_task_index'],)
+        elif stage in transport:
+            tiles = _transfer_profile_tiles(args, transport[stage], spec, expert_starts)
+        if tiles:
+            args['tile_ids'] = list(tiles)
+            if len(tiles) == 1:
+                args['tile_id'] = tiles[0]
+            event['name'] += ''.join(f'_tile_{tile}' for tile in tiles)
+
+
+def _capture_token_wave_annotation(granularity, *, spec, quant_stages, wave_stages, descriptor, scratch,
+                                   group_list, routes):
+    """Snapshot only per-invocation metadata and release Device tensors at the drain."""
+    packets = read_token_wave_packets(scratch, descriptor, spec.local_experts) if granularity == 'wave' else ()
+    transport = {stage: (offsets.cpu().tolist(), sizes.cpu().tolist(), split)
+                 for stage, (offsets, sizes, split) in routes.items()}
+    return partial(_annotate_token_wave_trace, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
+                   packets=packets, row_ends=[0, *group_list.cpu().tolist()], transport=transport)
+
+
+def _token_wave_annotation_capture(buffers, host, spec, direction):
+    """Bind read-only route operands and stage labels from the launch graph."""
+    graph = host.graph
+    quant, activation, first, last = (('quant_x', 'swiglu_quant', 'up', 'down') if direction == 'forward'
+                                      else ('quant_dy', 'swiglu_grad_quant', 'da', 'dx'))
+    quant_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in (quant, activation))
+    wave_stages = tuple(operator_diagnostic_name(graph.get_op(op)) for op in (first, last))
+    if direction == 'backward':
+        wave_stages += tuple(operator_diagnostic_name(graph.get_op(op)) for op in ('dw2', 'dw1'))
+    transport = {}
+    # A Pull reads its local destination. A Combine writes from its local source.
+    for role, offset_slot in (('dispatch', 0), ('combine', 2)):
+        op = graph.get_op(role)
+        positions = op.param_positions
+        transport[operator_diagnostic_name(op)] = (buffers[positions[offset_slot]], buffers[positions[3]], op.split_value)
+    return partial(_capture_token_wave_annotation, spec=spec, quant_stages=quant_stages, wave_stages=wave_stages,
+                   descriptor=host.wave_descriptor, scratch=buffers[-1],
+                   group_list=buffers[graph.get_op(first).param_positions[2]], routes=transport)
+
+
 def profile_mx_launch(buffers: Sequence[Any], runtime: Any, events: Any, spec: Any,
                       direction: str, prepare: Callable, launch: Callable, *, scope=None) -> None:
     """Submit the graph through the shared diagnostic lifecycle."""
     parameters = mx_profile_bindings(buffers, runtime.runtime, events)
+    capture = _token_wave_annotation_capture(buffers, runtime.host, spec, direction) if runtime.wave is not None else None
     with runtime.diagnostics.launch(
-            parameters, direction=direction, fallback_event_counters=events, tags=scope) as call:
+            parameters, direction=direction, fallback_event_counters=events, tags=scope,
+            capture_trace_annotation=capture) as call:
         # Use master's diagnostic lifecycle; normal launches bypass it entirely.
         descriptor = prepare(buffers, call.runtime_config, call.event_counters, spec)
         launch(buffers, call.runtime_config, call.event_counters, call.diagnostic_buffer, descriptor)

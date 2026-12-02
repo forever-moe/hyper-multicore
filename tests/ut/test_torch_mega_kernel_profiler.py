@@ -182,6 +182,50 @@ def test_invocation_tags_survive_trace_export():
     assert event["args"]["direction"] == "backward"
 
 
+def test_annotation_failures_keep_base_trace_at_pending_limit():
+    runtime = _FakeRuntime()
+    profiler = torch_profiler.mega_kernel_profile(detailed_task_names=True, max_pending_calls=1)
+
+    def capture_failed(_granularity):
+        raise ValueError("missing Wave metadata")
+
+    def annotate_failed(_granularity):
+        def annotate(trace):
+            next(item for item in trace["traceEvents"] if item["ph"] == "X")["name"] = "Partial"
+            raise ValueError("invalid Wave membership")
+
+        return annotate
+
+    def capture_succeeded(granularity):
+        assert granularity == "task"
+
+        def annotate(trace):
+            event = next(item for item in trace["traceEvents"] if item["ph"] == "X")
+            event["name"] += "_tile_6"
+
+        return annotate
+
+    with (
+        patch.object(torch_profiler.torch, "npu", _FakeNpu(), create=True),
+        patch.object(torch_profiler.torch, "empty", return_value=_FakeProfileBuffer(b"1000")),
+        profiler,
+    ):
+        for capture in (capture_failed, annotate_failed, capture_succeeded):
+            call = profiler.acquire_call(runtime, None, "forward")
+            call.capture_trace_annotation = capture
+            call.complete()
+        assert runtime.parse_calls == []
+
+    trace = profiler._last_trace
+    assert trace["megaKernelCycleTrace"]["warnings"] == [
+        "Invocation 0 trace annotation unavailable: missing Wave metadata",
+        "Invocation 1 trace annotation failed: invalid Wave membership",
+    ]
+    assert [(item["args"]["invocation_id"], item["name"]) for item in trace["traceEvents"] if item["ph"] == "X"] == [
+        (0, "Compute"), (1, "Compute"), (2, "Compute_tile_6"),
+    ]
+
+
 def test_wave_window_skips_ordinary_calls_and_orders_varying_workers(tmp_path):
     ordinary = LaunchArguments(object(), None, None, None)
     runtime = SimpleNamespace(spec=SimpleNamespace(profile_record_floors=None), kernel_name="WholeExpert")

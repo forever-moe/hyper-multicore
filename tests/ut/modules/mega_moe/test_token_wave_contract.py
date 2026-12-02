@@ -1,12 +1,18 @@
 """Verify the MXFP8 wave descriptor and the device's variable-row partition rules."""
+import struct
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
 
 from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
+from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import _capture_token_wave_annotation
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.token_wave import (
-    token_wave_profile_records, token_wave_storage_bytes, validate_token_wave_device,
+    serialize_token_wave_plan, token_wave_profile_records, token_wave_storage_bytes, validate_token_wave_device,
 )
 from hyper_multicore.modules.mega_moe.schedule import explain_schedule, resolve_compute_split
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
@@ -169,3 +175,62 @@ def test_token_wave_builds_ep64_queues_with_shared_aiv_owners(monkeypatch):
                         assert owners.setdefault(peer, queue['worker']) == queue['worker']
         assert owners.keys() == set(range(spec.rank_id))
         assert len(set(owners.values())) == spec.num_cube_cores
+
+
+@pytest.mark.parametrize(('split', 'direction', 'first', 'last', 'quant'), [
+    (256, 'forward', 'Up', 'Down', 'QuantX'),
+    (512, 'backward', 'Da', 'Dx', 'QuantDy'),
+])
+def test_detailed_trace_links_tiles_across_task_and_wave(split, direction, first, last, quant):
+    """Match exact Wave membership and a transfer spanning two Tiles after an empty expert."""
+    expert_count = 2
+    spec = SimpleNamespace(local_experts=expert_count, rank_id=2, local_num_tokens=1024,
+                           hidden_size=64, compute_split=split)
+    descriptor = serialize_token_wave_plan(receive_capacity=split + 80, local_experts=expert_count,
+                                           compute_split=split, stage_tasks=(0, 1, 2, 3))
+    capacity = struct.unpack('<12I', descriptor)[4]
+    scratch = bytearray(token_wave_storage_bytes(descriptor, expert_count, 32))
+    packet_words = (0, 0, 0, 0x80000201, 1, 2, 0, 6)
+    if direction == 'backward':
+        packet_words += (2, 0, 0, 9)
+    packet_words += (0, 0, 0, 0xFFFFFFFF)
+    struct.pack_into(f'<{len(packet_words)}I', scratch, 4 * (1 + expert_count + capacity * 5), *packet_words)
+    group_list = torch.tensor([0, split + 80])
+    offsets = torch.tensor([0, (split - 32) * spec.hidden_size])
+    sizes = torch.tensor([0, 64 * spec.hidden_size])
+    routes = {stage: (offsets, sizes, 128) for stage in ('Dispatch', 'Combine')}
+
+    def event(name, stage, **args):
+        return {'ph': 'X', 'name': name, 'args': {'task_stage': stage, **args}}
+
+    for wave in (False, True):
+        entries = [event('Expert5_Dispatch_task9', 'Dispatch', stage_task_index=8),
+                   event(f'Expert5_{quant}_task1', quant, stage_task_index=0),
+                   event('Expert5_Combine_task9', 'Combine', stage_task_index=8)]
+        if wave:
+            entries.extend([
+                event(f'{first} wave', first, wave_id=0),
+                event(f'{first} FIX', first, tile_id=1, end_kind='fix_observed'),
+                event(f'{last} wave', last, wave_id=1),
+            ])
+            expected = [f'{first}_wave0_tile_0_tile_1', f'{first}_wave0_FIX_task2_tile_1',
+                        f'{last}_wave1_tile_0_tile_1']
+            if direction == 'backward':
+                entries.append(event('Dw2 wave', 'Dw2', wave_id=2))
+                expected.append('Expert5_Dw2_wave2')
+        else:
+            entries.append(event(f'Expert5_{first}_task2', first, tile_id=1, m_block_in_tile=split // 256 - 1))
+            expected = [f'Expert5_{first}_task2_tile_1']
+        annotate = _capture_token_wave_annotation(
+            'wave' if wave else 'task', spec=spec, quant_stages=(quant,), wave_stages=(first, last, 'Dw2'),
+            descriptor=descriptor, scratch=torch.frombuffer(scratch, dtype=torch.uint8),
+            group_list=group_list, routes=routes,
+        )
+        annotate({'traceEvents': entries})
+        assert [item['name'] for item in entries] == [
+            'Expert5_Dispatch_task9_tile_0_tile_1', f'Expert5_{quant}_task1_tile_0',
+            'Expert5_Combine_task9_tile_0_tile_1', *expected,
+        ]
+        if wave:
+            fix = entries[4]['args']
+            assert (fix['wave_id'], fix['task_number'], fix['tile_ids']) == (0, 2, [1])

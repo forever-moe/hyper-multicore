@@ -21,7 +21,7 @@ from typing import Any
 
 import torch
 
-from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchContext
+from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchContext, TraceAnnotationCapture
 from hyper_multicore.diagnostics.common.graph import DiagnosticSpec, GraphDiagnosticMetadata
 from hyper_multicore.diagnostics.common.runtime import PreparedDiagnosticRuntime
 from hyper_multicore.diagnostics.common.session import _get_active_session
@@ -56,6 +56,7 @@ class MegaKernelDiagnostics:
         self, parameters: Sequence[torch.Tensor | None], *, direction: str,
         fallback_event_counters: torch.Tensor | None = None,
         tags: dict[str, str] | None = None,
+        capture_trace_annotation: TraceAnnotationCapture | None = None,
     ) -> DiagnosticCall:
         """Select exactly one tool, or return an ordinary no-op context.
 
@@ -66,8 +67,11 @@ class MegaKernelDiagnostics:
             parameters: Complete native ABI bindings for this invocation.
             direction: Forward or backward invocation direction.
             fallback_event_counters: Existing execution-owned event counters, if any.
+            capture_trace_annotation: Optional snapshot of detailed trace metadata after device synchronization.
         """
-        context = LaunchContext(self._runtime, parameters, direction, fallback_event_counters, tags)
+        context = LaunchContext(
+            self._runtime, parameters, direction, fallback_event_counters, tags, capture_trace_annotation,
+        )
         session = _get_active_session()
         if session is None or not session.is_capture_enabled():
             return DiagnosticCall(context.ordinary_arguments())

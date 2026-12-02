@@ -31,7 +31,9 @@ from hyper_multicore.diagnostics.common.session import (
     _deactivate_session,
 )
 from hyper_multicore.diagnostics.profiler.cycle_trace import _PreparedProfileRuntime
-from hyper_multicore.diagnostics.common.call import DiagnosticCall, LaunchArguments, LaunchContext
+from hyper_multicore.diagnostics.common.call import (
+    DiagnosticCall, LaunchArguments, LaunchContext, TraceAnnotationCapture, TraceAnnotator,
+)
 from hyper_multicore.diagnostics.common.schedule import DiagnosticAction
 
 
@@ -45,6 +47,8 @@ class _RawInvocation:
     step: int
     invocation_id: int
     tags: dict[str, str] = field(default_factory=dict)
+    trace_annotator: TraceAnnotator | None = None
+    annotation_warning: str | None = None
 
 
 @dataclass
@@ -143,6 +147,7 @@ class _ProfileCall(DiagnosticCall):
         self.invocation_id = invocation_id
         self.finished = False
         self.tags: dict[str, str] = {}
+        self.capture_trace_annotation: TraceAnnotationCapture | None = None
 
     def complete(self) -> None:
         """Mark the direct-write profile buffer as complete after a successful launch."""
@@ -309,6 +314,8 @@ class TorchMegaKernelProfiler:
             runtime = _PreparedProfileRuntime(context.runtime, granularity=self._granularity)
             self._profile_runtimes[context.runtime] = runtime
         call = self.acquire_call(runtime, context.fallback_event_counters, context.direction)
+        if self._detailed_task_names:
+            call.capture_trace_annotation = context.capture_trace_annotation
         tags = getattr(context, "tags", None)
         if tags is not None:
             if not all(isinstance(k, str) and isinstance(v, str) for k, v in tags.items()):
@@ -431,6 +438,12 @@ class TorchMegaKernelProfiler:
             profile_buffer = call.diagnostic_buffer
             if keep and runtime is not None and profile_buffer is not None:
                 host_data = profile_buffer.cpu().numpy().tobytes()
+                annotation = warning = None
+                if call.capture_trace_annotation is not None:
+                    try:
+                        annotation = call.capture_trace_annotation(self._granularity)
+                    except Exception as error:  # The underlying trace remains usable.
+                        warning = f"Invocation {call.invocation_id} trace annotation unavailable: {error}"
                 self._raw_invocations.append(
                     _RawInvocation(
                         runtime=runtime,
@@ -439,6 +452,8 @@ class TorchMegaKernelProfiler:
                         step=call.step,
                         invocation_id=call.invocation_id,
                         tags=dict(call.tags),
+                        trace_annotator=annotation,
+                        annotation_warning=warning,
                     )
                 )
             self._release_profile_buffer(call, cache=True)
@@ -498,8 +513,20 @@ class TorchMegaKernelProfiler:
         ]
         global_anchor = min(trace["megaKernelCycleTrace"]["anchorCycle"] for _, trace in parsed_invocations)
         accumulator = _TraceAccumulator(global_anchor)
+        warnings = []
         for invocation, trace in parsed_invocations:
+            if invocation.annotation_warning is not None:
+                warnings.append(invocation.annotation_warning)
+            if invocation.trace_annotator is not None:
+                try:
+                    invocation.trace_annotator(trace)
+                except Exception as error:
+                    warnings.append(f"Invocation {invocation.invocation_id} trace annotation failed: {error}")
+                    # A failed annotator may have already changed some events.
+                    trace = invocation.runtime.parse(invocation.data, detailed_task_names=self._detailed_task_names)
             accumulator.append(invocation, trace)
+        if accumulator.dropped_count:
+            warnings.append(f"Device dropped {accumulator.dropped_count} cycle trace records")
 
         metadata_events = [event for event in accumulator.trace_events if event["ph"] == "M"]
         duration_events = sorted(
@@ -517,11 +544,7 @@ class TorchMegaKernelProfiler:
                 "droppedRecordCount": accumulator.dropped_count,
                 "detailedTaskNames": self._detailed_task_names,
                 "invocations": accumulator.invocation_metadata,
-                "warnings": (
-                    []
-                    if accumulator.dropped_count == 0
-                    else [f"Device dropped {accumulator.dropped_count} cycle trace records"]
-                ),
+                "warnings": warnings,
             },
         }
 

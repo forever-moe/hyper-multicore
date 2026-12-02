@@ -12,6 +12,8 @@ _PLAN_VERSION = 2
 TOKEN_WAVE_GMM_TILE = 't6'
 _WAVE_PLAN = struct.Struct('<12I')
 _WAVE_GROUPS = 3
+_WAVE_PACKET = struct.Struct('<4I')
+_PACKED_WAVE = 1 << 31
 _FIX_SLOTS = 4
 _TILE_EVENTS = 5
 
@@ -67,6 +69,26 @@ def _storage_bytes(tile_capacity: int, local_experts: int, cubes: int) -> int:
              + (groups + 1) * (_WAVE_GROUPS + 1) + 2 * cubes * _FIX_SLOTS
              + 2 * ((tile_capacity + 31) // 32))
     return 4 * words
+
+
+def read_token_wave_packets(scratch, descriptor: bytes, experts: int) -> list[tuple[int, tuple[int, ...]]]:
+    """Read the published stage and member IDs following device completion."""
+    tiles = _WAVE_PLAN.unpack(descriptor)[4]
+    offset = 4 * (1 + experts + tiles * _TILE_EVENTS)
+    size = (2 * (tiles + experts) + 1) * _WAVE_PACKET.size
+    packets = []
+    for *members, header in _WAVE_PACKET.iter_unpack(scratch[offset:offset + size].cpu().numpy()):
+        if header == 0xFFFFFFFF:
+            return packets
+        if header & _PACKED_WAVE:
+            stage = (header >> 24) & 3
+            ids = ((header >> (8 * i)) & 255 for i in range(_WAVE_GROUPS))
+            groups = tuple(index - 1 for index in ids if index)
+        else:
+            stage, count = divmod(header, _WAVE_GROUPS + 1)
+            groups = tuple(index - 1 for index in members[:count])
+        packets.append((stage, groups))
+    raise ValueError('Token Wave profiling packet array has no terminator')
 
 
 def token_wave_profile_records(descriptor: bytes, local_experts: int) -> dict[str, tuple[int, int]]:

@@ -857,12 +857,12 @@ def _duration_trace_event(
         for key in ("task_id", "stage_task_index", "task_number", "owner_id"):
             args.pop(key, None)
         if desc_id != WAVE_FIX_DESC:
-            args.update(wave_id=record["stage_task_index"], group_count=record["owner_id"],
+            args.update(wave_id=stage_index, group_count=record["owner_id"],
                         end_kind="submit" if desc_id == WAVE_SUBMIT_DESC else "complete")
-            name = f"{stage} wave"
+            name = f"{stage}_wave{stage_index}" if detailed_task_names else f"{stage} wave"
         else:
-            args.update(tile_id=record["stage_task_index"], end_kind="fix_observed")
-            name = f"{stage} FIX"
+            args.update(tile_id=stage_index, end_kind="fix_observed")
+            name = f"{stage}_FIX_task{stage_index + 1}_tile_{stage_index}" if detailed_task_names else f"{stage} FIX"
     return {
         "name": name,
         "cat": "MegaKernelInternal",

@@ -102,7 +102,7 @@ kernel、direction、rank、device、时间锚点及记录数。记录丢失或�
 | --- | --- | --- |
 | `schedule` | `None` | 采集整个 context；需要控制窗口时传入公共 `schedule()` 的返回值 |
 | `on_trace_ready` | `None` | 每个窗口完成后调用 `callback(capture)` |
-| `detailed_task_names` | `False` | 改为包含 owner/task 的展示名，如 `Expert3_GMM1_task72`；不改变原始 ID |
+| `detailed_task_names` | `False` | 显示 owner 和 task 编号，例如 `Expert3_GMM1_task72`。Token Wave 同时显示行块和 Wave 编号。 |
 | `max_pending_calls` | `16` | 正整数；限制同步回读之前保留的调用 buffer 数量，不改变每个 worker 的记录容量 |
 | `granularity` | `"task"` | `"task"` 为逐 task 采集，`"wave"` 为支持路径的稀疏采集 |
 
@@ -118,8 +118,14 @@ FIX 完成信号时记录 `tile_id`。事件的 `end_kind` 区分 AIC 提交、d
 使用与源码配套的原生制品时，Token Wave 的逐 task 记录保留专家模板 `task_id`，用 `tile_id` 和
 `m_block_in_tile` 区分实际 Cube 行块。
 
+开启详细命名后，两种粒度都可在同一 Rank、同一次调用内用 `_tile_6(_|$)` 搜索 Tile 6。
+逐 task 的 Cube 记录显示 `Expert14_Up_task7_tile_6`，稀疏 Wave 显示 `Up_wave4_tile_5_tile_6`，
+对应的 FIX 完成点显示 `Up_wave4_FIX_task7_tile_6`。实际覆盖多个 Tile 的通信和 Wave 记录逐个追加
+`_tile_N`。权重梯度按专家归约，Wave 标签使用专家编号，例如 `Expert14_Dw1_wave87`。
+详细标签使用调用完成后回读的路由元数据和 Wave 成员表生成。
+
 ```python
-with profiler.mega_kernel_profile(granularity="wave") as capture:
+with profiler.mega_kernel_profile(granularity="wave", detailed_task_names=True) as capture:
     train_step()
 
 capture.export_chrome_trace(f"traces/rank{rank}.json")
