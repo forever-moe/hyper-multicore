@@ -558,9 +558,11 @@ tuning = MegaMoeTuningOptions(
 ```
 
 对于 Ascend 950 的路由专家 MXFP8 路径，可以显式开启正反向 Token Wave。
-该策略要求原生适配器 ABI 9、EP8、32 个 AIC、UDMA Pull、`t6`、`hidden_size=7168`、`intermediate_size=3072`，
-以及 `dispatch_split=combine_split=128`。调度的 `lowering` 用 `"auto"`，
-`queue_ready_lookahead` 用 `None`。同一 EP 组使用相同的有效策略与计算 Tile 行数。
+该策略要求原生适配器 ABI 9 和 UDMA Pull，按 EP 拓扑和设备可用 AIC 数建表。
+Token Wave 使用 `t6` GMM。`hidden_size` 和 `intermediate_size` 须按 64 对齐，
+且 `max(hidden_size, 2 * intermediate_size)` 不能超过 `256 × AIC 数`。
+通信分片沿用 MegaMoE 的通用规则。调度的 `lowering` 用 `"auto"`，
+`queue_ready_lookahead` 用 `None`。同一 EP 组使用相同的有效策略和分片配置。
 Token Wave 使用 FC2 后的路由概率加权，并要求关闭选择性重算。
 
 ```python
@@ -577,7 +579,8 @@ tuning = MegaMoeTuningOptions(
 反向输入梯度按 Tile 回传，权重梯度仍按专家归约。稀疏采集见[诊断指南](diagnostics.md#采集配置)。
 运行时用实际路由生成 Tile。默认路由允许同一 EP 组内输入长度不同，以及连续调用间的长度变化。
 启用[设备路由](#设备路由)时，同次调用的各 rank 输入仍须等长。
-EP8 的每个远端 peer 使用独立的 AIV1 owner。Token Wave 的 Combine 按单片的 Tile 就绪条件提交。
+多个远端 peer 可以复用同一个 AIV1 owner，并在该 owner 上按 FIFO 执行。
+Token Wave 的 Combine 按单片的 Tile 就绪条件提交。
 
 在 `arch22` 上明确要求 BF16 Push 使用 compact 批处理和 8 槽 Vector 扫描：
 

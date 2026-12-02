@@ -3,7 +3,7 @@
 
 import struct
 
-from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TILES, resolve_mx_gmm_tile
+from hyper_multicore.tasks.gmm_mxfp8 import MX_GMM_TILES
 
 from ...spec import MegaMoeSpec
 
@@ -22,13 +22,18 @@ def _tile_capacity(receive_capacity: int, local_experts: int, compute_split: int
 
 
 def validate_token_wave_device(spec: MegaMoeSpec) -> None:
-    """Validate the first-use device and transport selected by the EP group."""
-    if (spec.architecture, spec.num_cube_cores, spec.ep_size, spec.transport_engine) != (3510, 32, 8, 'udma'):
-        raise ValueError('token_wave requires Ascend 950 with 32 Cube cores and EP8 UDMA Pull')
-    if (spec.hidden_size, spec.intermediate_size) != (7168, 3072):
-        raise ValueError('token_wave requires hidden_size=7168 and intermediate_size=3072')
-    if resolve_mx_gmm_tile() != TOKEN_WAVE_GMM_TILE:
-        raise ValueError('token_wave requires the t6 MXFP8 Cube tile')
+    """Check the transport and GMM geometry required by the wave worker."""
+    if spec.transport_engine != 'udma':
+        raise ValueError('token_wave requires UDMA Pull')
+    if spec.hidden_size % 64 or spec.intermediate_size % 64:
+        raise ValueError('token_wave requires hidden_size and intermediate_size to be multiples of 64')
+    base_n = MX_GMM_TILES[TOKEN_WAVE_GMM_TILE][1]
+    if max(spec.hidden_size, 2 * spec.intermediate_size) > base_n * spec.num_cube_cores:
+        raise ValueError(
+            'token_wave GMM requires at least one Cube per N block for each M block '
+            f'(hidden_size={spec.hidden_size}, intermediate_size={spec.intermediate_size}, '
+            f'base_n={base_n}, Cube cores={spec.num_cube_cores})'
+        )
 
 
 def serialize_token_wave_plan(

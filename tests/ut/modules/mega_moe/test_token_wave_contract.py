@@ -3,12 +3,13 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 
+from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 from hyper_multicore.modules.mega_moe.backends.mxfp8.graph import build_mxfp8_runtime
 from hyper_multicore.modules.mega_moe.backends.mxfp8.token_wave import (
-    token_wave_profile_records, token_wave_storage_bytes,
+    token_wave_profile_records, token_wave_storage_bytes, validate_token_wave_device,
 )
+from hyper_multicore.modules.mega_moe.schedule import explain_schedule, resolve_compute_split
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
-from hyper_multicore.modules.mega_moe.schedule import explain_schedule
 from hyper_multicore.scheduler.config import TaskType
 from tests.common.native_sources import native_source
 
@@ -137,3 +138,34 @@ int main(int, char **argv) {
     subprocess.run(['g++', '-std=c++17', '-I', str(header.parent), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary), str(descriptor),
                     str(token_wave_storage_bytes(plan, spec.local_experts, spec.num_cube_cores))], check=True)
+
+
+def test_token_wave_builds_ep64_queues_with_shared_aiv_owners(monkeypatch):
+    monkeypatch.setenv('HYPER_MULTICORE_MX_GMM_TILE', 'baseline')
+    scheduler = MegaMoeSchedulerOptions(policy='token_wave')
+    tuning = MegaMoeTuningOptions(dispatch_mode='pull', dispatch_split=256, scheduler=scheduler)
+    spec = MegaMoeSpec(
+        local_num_tokens=512, hidden_size=6144, intermediate_size=2048, num_experts=64 * 7, top_k=8,
+        initial_capacity_factor=None, receive_capacity=8192, ep_size=64, ep_group=None, rank_id=63,
+        num_cube_cores=24, architecture=3510, precision='mxfp8', dispatch_mode='pull',
+        transport_engine='udma', udma_dual_qp=True, pair_peer_puts=True,
+        schedule_policy=scheduler.policy, compute_split=resolve_compute_split(tuning, scheduler, 'mxfp8'),
+        dispatch_split=tuning.dispatch_split,
+    )
+    validate_token_wave_device(spec)
+    fragments_per_peer = spec.local_experts * (spec.local_num_tokens // spec.dispatch_split)
+    for forward in (True, False):
+        runtime = build_mxfp8_runtime(spec, forward=forward)
+        cfg = runtime.config
+        plan = explain_schedule(cfg)
+        assert len(plan['queues']) == spec.num_cube_cores
+        owners = {}
+        for queue in plan['queues']:
+            for task_id in queue['tasks']:
+                task = cfg.all_tasks[task_id]
+                if task.task_type == TaskType.TASK_SHMEM_GET_MEM:
+                    peer = task.task_index // fragments_per_peer
+                    if peer != spec.rank_id:
+                        assert owners.setdefault(peer, queue['worker']) == queue['worker']
+        assert owners.keys() == set(range(spec.rank_id))
+        assert len(set(owners.values())) == spec.num_cube_cores

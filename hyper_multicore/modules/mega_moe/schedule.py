@@ -53,8 +53,6 @@ def resolve_compute_split(tuning, scheduler, precision):
         raise ValueError('token_wave requires MXFP8 Pull')
     if scheduler.queue_ready_lookahead is not None or scheduler.lowering != 'auto':
         raise ValueError('token_wave requires queue_ready_lookahead=None and lowering="auto"')
-    if (tuning.dispatch_split, tuning.combine_split) != (128, 128):
-        raise ValueError('token_wave requires dispatch_split=128 and combine_split=128')
     if split is None:
         return 256
     if type(split) is not int or split not in (256, 512):
