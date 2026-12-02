@@ -559,8 +559,8 @@ tuning = MegaMoeTuningOptions(
 
 对于 Ascend 950 的路由专家 MXFP8 路径，可以显式开启正反向 Token Wave。
 该策略要求原生适配器 ABI 9 和 UDMA Pull，按 EP 拓扑和设备可用 AIC 数建表。
-Token Wave 使用 `t6` GMM。`hidden_size` 和 `intermediate_size` 须按 64 对齐，
-且 `max(hidden_size, 2 * intermediate_size)` 不能超过 `256 × AIC 数`。
+`hidden_size` 和 `intermediate_size` 须按 64 对齐。GMM 的 N 向基本块为 256 列，
+每个行块的 N 向分块数不能超过 AIC 数，即 `max(hidden_size, 2 * intermediate_size) <= 256 × AIC 数`。
 通信分片沿用 MegaMoE 的通用规则。调度的 `lowering` 用 `"auto"`，
 `queue_ready_lookahead` 用 `None`。同一 EP 组使用相同的有效策略和分片配置。
 Token Wave 使用 FC2 后的路由概率加权，并要求关闭选择性重算。
