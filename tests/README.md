@@ -32,6 +32,7 @@ NPU 用例位于 `torch/`：
 - `shmem/` 按相同方式组织通信测试。
 - `benchmark_mega_mhc.py` 和 `benchmark_mega_mhc_grad.py` 是独立精度对照脚本，
   不属于 pytest 自动收集的套件。运行 `pytest tests/torch` 不会执行它们。
+- [PanGu Router 到 MegaMoE 前向采集](#pangu-router-到-megamoe-前向采集)是独立设备复现入口。
 
 launcher 及其顶层导入必须保持轻量，不导入 Torch、torch-npu 或 HyperMulticore。
 框架和设备初始化放在 worker 中。复用现有组件的 launcher/helper，避免另建启动流程。
@@ -337,3 +338,25 @@ python -m pytest tests/torch/test_mega_moe_device_route.py::test_mxfp8_selective
 第一项检查 FC2 前后加权、路由/共享重算的输出与全部梯度；第二项覆盖零概率、冷专家、
 非整块 token 数、多个未完成前向和乱序反向，并在反向前替换物理权重轴。
 CPU 测试仅验证 ABI、任务依赖和参数，不代表上述 NPU 数值验收通过。
+
+### PanGu Router 到 MegaMoE 前向采集
+
+使用 Ascend950 和当前源码配套的 native payload。用例复现 64P 作业
+`5a5aadfb-0d49-4023-b16b-e26d1ed0a55a` 的前向算子流，沿用 FP32 Sigmoid Top-K Router、
+固定路由、FC2 后加权、MXFP8 Pull 和共享专家融合。默认单卡保留每 rank 的 4096 token、
+8 个本地专家、Top-K 8、Hidden 7168 和专家宽度 2560，也可用 `torchrun` 增加 EP rank。
+该用例只依赖 HyperMulticore 和 CANN，无需加载 PanGu 或训练数据。
+
+```bash
+source /path/to/cann/set_env.sh
+source build/native/payload/hyper_multicore/lib/set_env.bash
+python -m tests.torch.profile_mega_moe_pangu_forward --output-dir traces/pangu-moe-ep1
+```
+
+从源码根目录运行。把 `python -m` 改为 `torchrun --standalone --nproc-per-node=2 -m`
+可采集有跨卡 Dispatch 和 Combine 的 EP2 路径。输出目录每次使用新路径。需要缩短单次负载时，
+可指定 `--tokens 256`。设备路由默认开启，可通过 `HYPER_MULTICORE_MEGAMOE_DEVICE_ROUTE=0` 关闭。
+
+用例在预热后只采集 rank 0 的一次前向，从 CANN 导出的 `kernel_details.csv` 核对
+`MoeTokenPermute → HyperMegaMoeMxfp8 → MoeTokenUnpermute` 的顺序。终端打印匹配的实际内核名和耗时，
+同目录的 `trace_view.json` 可查看完整时间线，包括两段之间的其他任务。
