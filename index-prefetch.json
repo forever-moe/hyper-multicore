@@ -1,0 +1,20 @@
+{
+  "rank": 0,
+  "aiv_block": 9,
+  "forward_prefetch_count": 7,
+  "WaitDependency": {
+    "start_us": 26.443,
+    "duration_us": 0.327,
+    "name": "Expert0_Dispatch_WaitDependency_task1025"
+  },
+  "Dispatch": {
+    "start_us": 26.896,
+    "duration_us": 53.039,
+    "name": "Expert0_Dispatch_task1025"
+  },
+  "IndexPrefetch": {
+    "start_us": 29.131,
+    "duration_us": 7.752,
+    "name": "Expert0_Dispatch_IndexPrefetch_task1025"
+  }
+}
