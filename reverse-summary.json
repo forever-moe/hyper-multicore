@@ -1,0 +1,163 @@
+{
+  "revision": "b2b181972e8bcda3a71821f097b34e84b9a80976",
+  "benchmark": "ep4-4k-reverse",
+  "ep": 4,
+  "timings_ms": {
+    "external": {
+      "forward": {
+        "p50": 7.560544490814209,
+        "p95": 7.891163444519043,
+        "samples": 144
+      },
+      "backward": {
+        "p50": 14.157864570617676,
+        "p95": 14.685395574569702,
+        "samples": 144
+      },
+      "step": {
+        "p50": 21.702878952026367,
+        "p95": 22.266044235229494,
+        "samples": 144
+      }
+    },
+    "forward": {
+      "forward": {
+        "p50": 7.218099117279053,
+        "p95": 7.794425010681152,
+        "samples": 144
+      },
+      "backward": {
+        "p50": 14.228911876678467,
+        "p95": 14.808570909500123,
+        "samples": 144
+      },
+      "step": {
+        "p50": 21.547507286071777,
+        "p95": 22.045254516601563,
+        "samples": 144
+      }
+    },
+    "both": {
+      "forward": {
+        "p50": 7.170359134674072,
+        "p95": 7.664322447776795,
+        "samples": 144
+      },
+      "backward": {
+        "p50": 13.83183240890503,
+        "p95": 14.840783739089966,
+        "samples": 144
+      },
+      "step": {
+        "p50": 21.101908683776855,
+        "p95": 22.082182216644288,
+        "samples": 144
+      }
+    }
+  },
+  "isolated_permute_us": {
+    "external": {
+      "forward": [
+        219.324
+      ],
+      "backward": [
+        225.525,
+        227.23
+      ]
+    },
+    "forward": {
+      "forward": [],
+      "backward": [
+        225.769,
+        228.315
+      ]
+    },
+    "both": {
+      "forward": [],
+      "backward": []
+    }
+  },
+  "cann_kernel_us": {
+    "external": {
+      "forward": {
+        "Metadata": [
+          6.715
+        ],
+        "MegaKernel": [
+          6618.386
+        ],
+        "Token restore": [
+          249.693
+        ]
+      },
+      "backward": {
+        "Metadata": [],
+        "MegaKernel": [
+          10372.907
+        ],
+        "Token restore": [
+          249.493
+        ]
+      }
+    },
+    "forward": {
+      "forward": {
+        "Metadata": [
+          67.278
+        ],
+        "MegaKernel": [
+          6386.658
+        ],
+        "Token restore": [
+          249.463
+        ]
+      },
+      "backward": {
+        "Metadata": [],
+        "MegaKernel": [
+          10375.383
+        ],
+        "Token restore": [
+          249.273
+        ]
+      }
+    },
+    "both": {
+      "forward": {
+        "Metadata": [
+          66.14
+        ],
+        "MegaKernel": [
+          6440.804
+        ],
+        "Token restore": [
+          248.931
+        ]
+      },
+      "backward": {
+        "Metadata": [],
+        "MegaKernel": [
+          10337.283
+        ],
+        "Token restore": [
+          249.091
+        ]
+      }
+    }
+  },
+  "speedup_percent": {
+    "forward": {
+      "p50": 4.529374490834826,
+      "p95": 1.2259083786318237
+    },
+    "backward": {
+      "p50": 2.7906523788671422,
+      "p95": -0.21752827998533508
+    },
+    "step": {
+      "p50": 2.7690808651605225,
+      "p95": 0.8257507110054907
+    }
+  },
+  "bitwise": "112/112"
+}
