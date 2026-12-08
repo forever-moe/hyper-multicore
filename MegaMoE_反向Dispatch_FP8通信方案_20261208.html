@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MegaMoE 反向 Dispatch MXFP8 通信方案</title>
+<style>
+:root{color-scheme:light}*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#20364b;font:18px/1.8 "Microsoft YaHei","Noto Sans CJK SC",sans-serif}main{max-width:1450px;margin:0 auto;padding:36px 30px 70px;background:#fff}h1{font-size:32px;line-height:1.4}h2{font-size:25px;margin-top:42px}h3{font-size:20px;margin-top:25px}p{margin:12px 0}a{color:#175b9b;overflow-wrap:anywhere}code{font-family:Consolas,monospace;font-size:.92em;overflow-wrap:anywhere}pre{padding:16px;background:#f2f5f8;white-space:pre-wrap;overflow-wrap:anywhere}.meta,.small{color:#52687b;font-size:16px}.lead{font-size:21px}.note{border-left:4px solid #d48a36;background:#fff5e5;padding:12px 18px}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;margin:16px 0}th,td{padding:12px 14px;border:1px solid #cfdae3;text-align:left;vertical-align:top}th{background:#eef3f8}figure{margin:24px 0}figure svg{width:100%;height:auto;display:block}figcaption{font-size:16px;color:#52687b;margin-top:10px}.two-col{display:grid;grid-template-columns:1fr 1fr;gap:26px}.matrix{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;max-width:460px}.matrix span{padding:12px 8px;text-align:center;font-family:Consolas,monospace}ul,ol{padding-left:27px}li{margin:9px 0}.nav{display:flex;flex-wrap:wrap;gap:12px 24px;margin:22px 0}@media(max-width:700px){body{font-size:17px}main{padding:20px 14px}h1{font-size:26px}.two-col{grid-template-columns:1fr}th,td{padding:8px}}
+</style>
+</head>
+<body><main>
+<h1>MegaMoE 反向 Dispatch 的 MXFP8 通信方案</h1>
+<p class="meta">2026-12-08 修订 · 源码依据 73e2151（包含前向低精 Dispatch）· 本文描述拟实现方案，反向低精与融合任务尚未实现、未完成训练验收。</p>
+<p class="lead"><strong>只压缩主反向的 dY Dispatch：源端行量化一次，传 FP8＋scale；接收端一份直接给激活梯度 GMM，另一份在一个 Vector 任务内反量化并列量化，再给权重梯度 GMM。</strong></p>
+<p>输入 X 重传和 dX Combine 保持 BF16。按下面这条目标数据流实现。下文先解释数据，再给出算子复用、事件与缓冲改动。</p>
+<div class="nav"><a href="#flow">数据流图</a><a href="#why">为什么还要列量化</a><a href="#operator">现有反量化算子</a><a href="#implementation">对接改动</a><a href="#bytes">通信字节</a><a href="#validation">验证要求</a></div>
+
+<h2>1. 先分清 dY、X 和 dX</h2>
+<div class="table-wrap"><table><thead><tr><th>对象</th><th>它是什么，发到哪里</th><th>本方案</th></tr></thead><tbody>
+<tr><td><strong>dY</strong></td><td>后续网络传回本层 MoE 输出的梯度。由原 token 所在卡发给路由专家所在卡。</td><td><strong>改为 MXFP8 Dispatch。</strong>同一份 dY 用于激活梯度 dA′ 和权重梯度 dW2 的计算。</td></tr>
+<tr><td><strong>X</strong></td><td>本层前向的原始输入。选择输入重算时，重新送到专家端，为 dW1 生成列量化输入。</td><td><strong>仍传原始 BF16。</strong>输入重算不等于重新生成 dY。</td></tr>
+<tr><td><strong>dX</strong></td><td>各专家算出的本层输入梯度贡献。Combine 送回原 token 所在卡，再按 token 汇总。</td><td><strong>仍传 BF16。</strong>FP8 Combine 是另一项有损设计，不纳入此方案。</td></tr>
+</tbody></table></div>
+<p>以下符号按线性层 <code>FC2(a′)=a′W2</code> 书写：<code>a=SwiGLU(FC1(X))</code>，概率前移时 <code>a′=p·a</code>。因此 <code>dA′=dY·W2^T</code>、<code>dW2=(a′)^T·dY</code>。dA′ 是加权激活 a′ 的梯度，之后再按现有概率逻辑得到 dA 和 dp；不要把概率再乘进通信前的 dY。</p>
+
+<h2 id="flow">2. 完整目标数据流：反量化在哪里做</h2>
+<figure><svg xmlns="http://www.w3.org/2000/svg" width="1440" height="2300" viewBox="0 0 1440 2300" role="img" aria-labelledby="title desc">
+<title id="title">反向 FP8 Dispatch：同一份 dY 的两条消费路径</title>
+<desc id="desc">源端行量化后传输 FP8 数据和 scale。接收端行表示直接供 dA 矩阵乘；另一支在拟新增 Vector 融合任务内反量化并沿专家 token 维列量化，供 dW2。输入 X 重传和 dX Combine 均维持 BF16。</desc>
+<text x="38" y="24" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="36" font-weight="600" fill="#20364b">反向 FP8 Dispatch：同一份 dY，分给两种计算</text>
+<text x="38" y="82" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="26" font-weight="400" fill="#52687b">目标设计｜只改 dY 通信；输入 X 重传与 dX 回传保持 BF16</text>
+<rect x="38" y="132" width="25" height="23" rx="4" fill="#e9f2fb" stroke="#b9c9d6" stroke-width="2"/>
+<text x="73" y="128" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="400" fill="#20364b">原数据／接收数据</text>
+<rect x="340" y="132" width="25" height="23" rx="4" fill="#ddf1e9" stroke="#b9c9d6" stroke-width="2"/>
+<text x="375" y="128" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="400" fill="#20364b">通信</text>
+<rect x="545" y="132" width="25" height="23" rx="4" fill="#fff0d4" stroke="#b9c9d6" stroke-width="2"/>
+<text x="580" y="128" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="400" fill="#20364b">量化／数值恢复</text>
+<rect x="900" y="132" width="25" height="23" rx="4" fill="#ebe6f7" stroke="#b9c9d6" stroke-width="2"/>
+<text x="935" y="128" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="400" fill="#20364b">矩阵乘 GMM</text>
+<rect x="1150" y="132" width="25" height="23" rx="4" fill="#ffe7dd" stroke="#b9c9d6" stroke-width="2"/>
+<text x="1185" y="128" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="23" font-weight="400" fill="#20364b">融合任务</text>
+<text x="38" y="195" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="29" font-weight="600" fill="#20364b">发送端：原 token 所在卡</text>
+<rect x="290" y="250" width="860" height="110" rx="12" fill="#e9f2fb" stroke="#b9c9d6" stroke-width="2"/>
+<text x="308" y="271.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">① 后续网络传来的 BF16 梯度 dY[T,H]</text>
+<text x="308" y="312.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">这是梯度，不是前向输入 X，也不是重算的激活</text>
+<polyline points="720,360 720,398" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="720,398 726.0,384.0 714.0,384.0" fill="#647b90"/>
+<rect x="290" y="400" width="860" height="125" rx="12" fill="#fff0d4" stroke="#b9c9d6" stroke-width="2"/>
+<text x="308" y="408.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">② 每个原 token 只做一次行量化</text>
+<text x="308" y="449.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">沿隐藏维 H 每 32 个值一组</text>
+<text x="308" y="490.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">得到：行 FP8 数据＋每组的 E8M0 scale</text>
+<polyline points="720,525 720,568" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="720,568 726.0,554.0 714.0,554.0" fill="#647b90"/>
+<rect x="290" y="570" width="860" height="125" rx="12" fill="#ddf1e9" stroke="#b9c9d6" stroke-width="2"/>
+<text x="308" y="578.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">③ Dispatch 传两部分：FP8 数据＋对应 scale</text>
+<text x="308" y="619.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">沿用保存的 token_id，二者按相同行序拉取</text>
+<text x="308" y="660.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">数据与 scale 全部完成后，才允许接收端使用</text>
+<text x="38" y="744" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="29" font-weight="600" fill="#20364b">接收端：路由专家所在卡</text>
+<rect x="290" y="795" width="860" height="110" rx="12" fill="#e9f2fb" stroke="#b9c9d6" stroke-width="2"/>
+<text x="308" y="816.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">④ 各来源 token 汇聚，按目标专家排列</text>
+<text x="308" y="857.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">收到的行 FP8＋scale，同一份数据分两路使用</text>
+<polyline points="720,905 720,940 350,940 350,985" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="350,985 356.0,971.0 344.0,971.0" fill="#647b90"/>
+<polyline points="720,905 720,940 1080,940 1080,985" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="1080,985 1086.0,971.0 1074.0,971.0" fill="#647b90"/>
+<rect x="38" y="990" width="624" height="145" rx="12" fill="#e9f2fb" stroke="#b9c9d6" stroke-width="2"/>
+<text x="56" y="1008.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">⑤A 直接使用行 FP8＋scale</text>
+<text x="56" y="1049.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">不先恢复成 BF16，不重新做行量化</text>
+<text x="56" y="1090.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">GMM 内部使用 scale 完成矩阵乘</text>
+<polyline points="350,1135 350,1218" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="350,1218 356.0,1204.0 344.0,1204.0" fill="#647b90"/>
+<rect x="38" y="1220" width="624" height="155" rx="12" fill="#ebe6f7" stroke="#b9c9d6" stroke-width="2"/>
+<text x="56" y="1243.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">GMM：计算激活梯度 dA′</text>
+<text x="56" y="1284.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">dA′ = dY × W2^T</text>
+<text x="56" y="1325.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">其后继续算激活反向与输入梯度 dX</text>
+<rect x="738" y="990" width="664" height="310" rx="12" fill="#ffe7dd" stroke="#b9c9d6" stroke-width="2"/>
+<text x="758" y="1012" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">⑤B 一个 Vector 融合任务（拟新增）</text>
+<rect x="764" y="1062" width="612" height="75" rx="12" fill="#fff0d4" stroke="#b9c9d6" stroke-width="2"/>
+<text x="782" y="1087.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">反量化：读 FP8＋scale，UB 内恢复 BF16</text>
+<polyline points="1070,1137 1070,1168" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="1070,1168 1076.0,1154.0 1064.0,1154.0" fill="#647b90"/>
+<rect x="764" y="1170" width="612" height="90" rx="12" fill="#fff0d4" stroke="#b9c9d6" stroke-width="2"/>
+<text x="782" y="1183.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">沿目标专家 token 维，每 32 行列量化</text>
+<text x="782" y="1222.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#20364b">输出：列 FP8 数据＋列 scale</text>
+<text x="758" y="1265" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="400" fill="#20364b">中间 BF16 留在片上，不写回显存</text>
+<polyline points="1070,1300 1070,1338" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="1070,1338 1076.0,1324.0 1064.0,1324.0" fill="#647b90"/>
+<rect x="738" y="1340" width="664" height="155" rx="12" fill="#ebe6f7" stroke="#b9c9d6" stroke-width="2"/>
+<text x="756" y="1363.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="600" fill="#20364b">GMM：计算权重梯度 dW2</text>
+<text x="756" y="1404.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">dW2 = (p·a)^T × dY</text>
+<text x="756" y="1445.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="27" font-weight="400" fill="#20364b">使用右路生成的列 FP8＋列 scale</text>
+<text x="55" y="1422" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="24" font-weight="400" fill="#52687b">左路只等行数据 ready；不必等右路列量化完成。</text>
+<text x="38" y="1540" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="29" font-weight="600" fill="#20364b">为什么右路还要恢复数值？</text>
+<rect x="38" y="1590" width="1364" height="160" rx="12" fill="#f2f5f8" stroke="#b9c9d6" stroke-width="2"/>
+<text x="56" y="1617.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="26" font-weight="600" fill="#20364b">行量化：同一个 token 的 H 方向每 32 个值，共用一个 scale。</text>
+<text x="56" y="1657.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="26" font-weight="400" fill="#20364b">列量化：同一个专家的 token 方向每 32 行，共用一个 scale。</text>
+<text x="56" y="1697.0" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="26" font-weight="400" fill="#20364b">转置行 FP8 不会生成列 scale。重算 X／激活，也不会重新生成原始 dY。</text>
+<text x="38" y="1800" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="29" font-weight="600" fill="#20364b">另外两条数据流：本方案保持 BF16，分别看待</text>
+<text x="38" y="1852" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">输入 X 重算：为第一层权重梯度 dW1 提供输入</text>
+<rect x="38" y="1900" width="395" height="115" rx="12" fill="#e9f2fb" stroke="#b9c9d6" stroke-width="2"/>
+<text x="56" y="1925.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">保存的原始 BF16 X</text>
+<text x="56" y="1964.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#20364b">不是 dY</text>
+<rect x="508" y="1900" width="395" height="115" rx="12" fill="#ddf1e9" stroke="#b9c9d6" stroke-width="2"/>
+<text x="526" y="1925.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">BF16 输入重传</text>
+<text x="526" y="1964.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#20364b">RestoreInputDispatch</text>
+<rect x="978" y="1900" width="424" height="115" rx="12" fill="#ebe6f7" stroke="#b9c9d6" stroke-width="2"/>
+<text x="996" y="1925.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">列量化 → dW1 GMM</text>
+<text x="996" y="1964.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#20364b">直接从原 BF16 生成列表示</text>
+<polyline points="433,1958 505,1958" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="505,1958 491.0,1952.0 491.0,1964.0" fill="#647b90"/>
+<polyline points="903,1958 975,1958" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="975,1958 961.0,1952.0 961.0,1964.0" fill="#647b90"/>
+<text x="38" y="2055" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">输入梯度 dX 回传：汇总专家贡献，交给前面的网络</text>
+<rect x="38" y="2100" width="395" height="115" rx="12" fill="#e9f2fb" stroke="#b9c9d6" stroke-width="2"/>
+<text x="56" y="2125.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">各路由专家的 BF16 dX</text>
+<text x="56" y="2164.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#20364b">不同专家是不同梯度贡献</text>
+<rect x="508" y="2100" width="395" height="115" rx="12" fill="#ddf1e9" stroke="#b9c9d6" stroke-width="2"/>
+<text x="526" y="2125.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">BF16 Combine</text>
+<text x="526" y="2164.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#20364b">原传输与完成机制</text>
+<rect x="978" y="2100" width="424" height="115" rx="12" fill="#ebe6f7" stroke="#b9c9d6" stroke-width="2"/>
+<text x="996" y="2125.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="600" fill="#20364b">按 token 求和＋共享 dX</text>
+<text x="996" y="2164.5" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="25" font-weight="400" fill="#20364b">保持原求和顺序与舍入</text>
+<polyline points="433,2158 505,2158" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="505,2158 491.0,2152.0 491.0,2164.0" fill="#647b90"/>
+<polyline points="903,2158 975,2158" fill="none" stroke="#647b90" stroke-width="3"/>
+<polygon points="975,2158 961.0,2152.0 961.0,2164.0" fill="#647b90"/>
+<text x="38" y="2250" dominant-baseline="text-before-edge" font-family="Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="22" font-weight="400" fill="#52687b">a = SwiGLU(FC1(X))；p 为路由概率；行／列均表示量化分组，不只是矩阵的存储转置。</text>
+</svg><figcaption>图中只有绿色框跨卡传输；橙色大框是一个拟新增 Vector 融合任务，其内部 BF16 临时值留在 UB。行数据 ready 后即可运行左路 GMM，不为右路列量化增加整核等待。图示 shape 为逻辑布局；CANN scale 的实际存储需按每 64 元素两份 scale 的打包规则接入。</figcaption></figure>
+<p><a href="MegaMoE_反向Dispatch_FP8通信方案_20261208.svg">SVG 原图放大</a> · <a href="MegaMoE_反向Dispatch_FP8通信方案_20261208.png">PNG 原图</a></p>
+<p class="note"><strong>“反量化计算仍需要”和“单独启动反量化算子”是两件事。</strong>本方案右路仍要把 FP8 乘回 scale，恢复数值后才生成新的列 scale；但不单独下发一个外部反量化 kernel，也不把完整 BF16 dY 写回显存再读一次。</p>
+
+<h2 id="why">3. 行量化为什么不能直接替代列量化</h2>
+<p>dA′ 的矩阵乘使用 dY 的行量化表示：沿隐藏维 H，每 32 个值一组。dW2 的矩阵乘使用 dY 的列量化表示：沿接收端同一个专家的 token 维，每 32 行一组。同一元素参与两种分组，分组最大值和 scale 通常不同。</p>
+<p>下面只为说明分组方向，画成 4×4 矩阵、每组 2 个值；实际 MXFP8 的分组大小是 32。相同标签的格子共享一个 scale，行编号是接收端的专家 token 顺序。</p>
+<div class="two-col"><div class="axis-example"><h3>行量化：供 dA′ 的 GMM</h3><div class="matrix" role="img" aria-label="行量化：供 dA′ 的 GMM，四行四列，示意分组大小为二"><span style="background:#dceafb">R11</span><span style="background:#dceafb">R11</span><span style="background:#fff0cd">R12</span><span style="background:#fff0cd">R12</span><span style="background:#e2f2e6">R21</span><span style="background:#e2f2e6">R21</span><span style="background:#f1e2f6">R22</span><span style="background:#f1e2f6">R22</span><span style="background:#ffe3dc">R31</span><span style="background:#ffe3dc">R31</span><span style="background:#e0f2f5">R32</span><span style="background:#e0f2f5">R32</span><span style="background:#ede7db">R41</span><span style="background:#ede7db">R41</span><span style="background:#e5e8f7">R42</span><span style="background:#e5e8f7">R42</span></div><p class="small">每行横着两个格子共享 scale；标签 R 相同为一组。</p></div><div class="axis-example"><h3>列量化：供 dW2 的 GMM</h3><div class="matrix" role="img" aria-label="列量化：供 dW2 的 GMM，四行四列，示意分组大小为二"><span style="background:#dceafb">C11</span><span style="background:#fff0cd">C12</span><span style="background:#e2f2e6">C13</span><span style="background:#f1e2f6">C14</span><span style="background:#dceafb">C11</span><span style="background:#fff0cd">C12</span><span style="background:#e2f2e6">C13</span><span style="background:#f1e2f6">C14</span><span style="background:#ffe3dc">C21</span><span style="background:#e0f2f5">C22</span><span style="background:#ede7db">C23</span><span style="background:#e5e8f7">C24</span><span style="background:#ffe3dc">C21</span><span style="background:#e0f2f5">C22</span><span style="background:#ede7db">C23</span><span style="background:#e5e8f7">C24</span></div><p class="small">每列竖着两个格子共享 scale；标签 C 相同为一组。</p></div></div>
+<p><strong>转置只能改变位置，不能从行量化后的数值生成“原始 BF16 直接列量化”的结果。</strong>本方案在右路恢复近似 dY，再按目标专家 token 分组生成列表示。因此 dW2 会出现额外量化误差，不能承诺与现有 BF16 Dispatch 逐位一致。输入／激活重算恢复的是 X／a，并不会恢复行量化丢失的原始 dY 信息。</p>
+<p>前向可以免这条接收端反量化路径，是因为 GMM1 只需通信带来的行表示；反向 dY 同时服务两类 GMM，才多出右路。单纯让 scale 在 GMM 内部被消费，不能解决缺少列表示的问题。</p>
+
+<h2 id="operator">4. 现成 AntiMxQuant 复用什么，还需要改什么</h2>
+<p><strong>反量化算子已有：Torch 接口 <code>torch_npu.npu_anti_mx_quant</code>，CANN 接口 <code>aclnnAntiMxQuant</code>。</strong>输入 FP8 数据和 E8M0 scale，输出 BF16／FP16／FP32。支持范围见 <a href="../../ops-nn/quant/anti_mx_quant/docs/aclnnAntiMxQuant.md">本地 CANN 接口文档</a>，设备实现见 <a href="../../ops-nn/quant/anti_mx_quant/op_kernel/arch35/anti_mx_quant_tail_axis.h">AntiMxQuantTailAxis</a>。</p>
+<p>我们之前的独立 Dispatch 原型已有 <a href="../../pangu_fsdp_1f1b_minimal_demo/artifacts/ep64_dispatch_semantic_20261130/code/dispatch_codec.py">实际调用代码</a>。64 个 rank 均留下了与独立 FP32 解码参考逐位一致的 <code>cann_dequant_preflight</code> 记录；该记录只验证当时 64 行输入的反量化值，<strong>不证明本方案反向梯度、融合任务或整网性能已通过</strong>。</p>
+<pre><code># 既有原型调用，展示可复用接口；不是 MegaMoE 内部融合任务
+# q 为 E4M3FN，packed_scale 为原型使用的 E8M0 字节载体布局。
+y_bf16 = torch_npu.npu_anti_mx_quant(
+    q, packed_scale, axis=-1, dst_type=15, src_type=292,
+)</code></pre>
+<p class="small">上例保留当时 Torch 扩展的类型编码；aclnn 接口使用另一套 dstType 编码（BF16 为 27），不能混用。正式接入需按目标镜像的 Torch schema 和 CANN 版本核对 dtype、scale 布局与特殊值语义。</p>
+<div class="table-wrap"><table><thead><tr><th>环节</th><th>已有依据</th><th>本次要实现</th></tr></thead><tbody>
+<tr><td>源端行量化</td><td>当前前向 QuantizeXRow 已使用锁定 row-only provider。</td><td>复用其量化数学，为 dY 建立独立入口、缓冲和就绪事件；原 token 仅量化一次。</td></tr>
+<tr><td>接收端反量化</td><td>AntiMxQuant 已有完整设备实现和原型校验。</td><td>复用／适配其 FP8 解码与 scale 处理原语。整算子默认按 GM 输入输出；仅串联两个现有 GM 接口仍会落地 BF16，需要适配为共享 UB tile 的计算接口。</td></tr>
+<tr><td>接收端列量化</td><td>现有 QuantDy 包含双轴量化；已有 column-only 适配可参考。</td><td>按接收端专家 token 分组，在 UB 中消费反量化数值；产出列 FP8 和列 scale。</td></tr>
+<tr><td><strong>反量化＋列量化融合任务</strong></td><td><strong>当前还没有本方案所需的现成融合入口。</strong></td><td>新增任务描述、tile 处理与接口适配，贯通“FP8＋scale → UB 数值恢复 → 列量化”，不落地完整 BF16 中间张量。</td></tr>
+</tbody></table></div>
+<p>具体复用前需检查 AntiMxQuant 是否已经进入 HyperMulticore 的锁源制品；本地有源码不等于构建中已带入。依赖版本、编译输入与设备入口适配一起落实，不能直接依赖另一目录中的开发源码。</p>
+
+<h2 id="implementation">5. 一条实现路线：源量化、传输、接收消费</h2>
+<ol>
+<li><strong>配置与协议统一。</strong>拟新增 <code>backward_dispatch_dtype="bf16"|"mxfp8"</code>，保留 BF16 默认。规范化值进入 spec、plan／runtime／launch cache key 和资源签名；所有 EP rank 一致。此选项目前尚不存在。</li>
+<li><strong>源端 dY 只量化一次。</strong>保持共享专家使用原始 BF16 dY；为 QdY 和 SdY 建独立源 plane。源量化完成且写入可见后，发布本代 source-ready。反向入口 AR 保留，但它发生在量化之前，不能代替这项就绪条件。</li>
+<li><strong>按相同 token_id 拉取 Q 与 scale。</strong>扩展 <code>RunIndexedBackwardGet</code> 的协议和 launch ABI，明确两个 plane 的长度、dtype、stride、版本和边界。复用 UDMA、双 QP、请求完成及代际机制，Q 和 scale 都完成后才发布行消费信用。</li>
+<li><strong>行表示直接给 dA′。</strong>通信接收 Q／scale 绑定原 dY 行量化输入，不再为左路重复量化；左路依赖行就绪事件。</li>
+<li><strong>右路执行融合反量化＋列量化。</strong>每个 tile 读取接收 Q／scale，在 UB 中按锁定反量化语义恢复 BF16，再沿目标专家 token 维列量化。tile 的行块满足 32 行量化分组，隐藏维按 32 的倍数分块，结合解码／归约／量化的 UB 总占用选择尺寸，不在 UB 中展开完整 R×H。空专家和尾块按 provider 的 padding／mask 语义处理。写完列 Q／scale 后发布对应列消费信用，dW2 仅等其所需列块。</li>
+<li><strong>输入重算和输出恢复继续使用原路径。</strong>原始 BF16 X 的 RestoreInputDispatch 独立生产 X_col 给 dW1；BF16 dX Combine、token 求和、共享梯度相加与 FP32 dW／FSDP RS 按现有逻辑执行。X 重传缓冲不能被新增 dY plane 提前覆盖。</li>
+</ol>
+<p>完成信用、终止计数与接收缓冲生命周期随图一起修改，不能只删除 QuantDy 的 Python 节点。与细粒度 Wave 配合时，按 tile 的真实生产者数发布信用，不增加全核屏障或 Host D2H。路由概率 p／dp 保持 FP32，概率 plane 的本地复制与通信数据共同满足已有完成条件。</p>
+
+<h3>缓冲与真实显存</h3>
+<p>直接复用原 dY 的行量化输出作为通信接收 plane；新增独立源 QdY／SdY；列输出仍供 dW2 使用。UB 只持有当前 tile 的反量化临时值，不创建完整 BF16 dY 恢复张量。但原 BF16 receive 空间还可能被 X 输入重算复用，不能因 dY 改 FP8 就直接删除。源 plane 约 28.875 MiB／卡；是否额外增加接收空间取决于复用和并发存活，实际峰值以 allocated 和生命周期记录为准。</p>
+
+<h2>6. 支持范围与数值边界</h2>
+<p>该设计限定 <code>ascend950 / arch3510</code>、MXFP8 后端、Pull／UDMA 索引 Dispatch、<code>apply_probs_before_fc2=True</code>、现有已支持的 permute／unpermute 融合配置。输入重算打开（<code>permute=True</code>），激活重算可开可关。dY 低精在数学上不依赖输入重算，但本文不扩展现有前向 FP8 的配置限制；未适配的 Push、token_wave、概率不前移组合应拒绝新选项，原 BF16 路径保持可用。</p>
+<p>复用当前锁定 provider 的 E4M3FN／E8M0、block32、RINT 与特殊值语义。源端行 Q／scale 应与原接收端对同一原始 dY 生成的行表示逐字节一致；验证一致后，dA′ 的输入表示不新增近似。右路从行 FP8 恢复后再列量化，会改变 dW2 的输入。dX、dp、dW1 与共享梯度的局部单层数值应按依赖分别验证，不能用“主要误差在 dW2”替代实际测试；整网更新后误差还会通过训练传播。</p>
+<p class="note"><strong>这不是严格无损通信。</strong>反量化只能恢复 FP8 所代表的近似值，不能恢复行量化已经丢失的 BF16 信息。若要求与当前 BF16 Dispatch 完全逐位一致，应保留原 BF16 传输路径。</p>
+
+<h2 id="bytes">7. 通信量估算：减少的是哪条流量</h2>
+<p>T4096、H7168、I2304、TopK6、EP64／384 路由专家，每卡 6 个专家，另有 1 个同宽共享专家。固定均衡下，每卡路由专家合计接收 <code>R=T×K=24576</code> 行。BF16 每行 14336 B；MXFP8 每行 7168 B 数据＋224 B scale，共 7392 B。</p>
+<div class="table-wrap"><table><thead><tr><th>路径</th><th>当前逻辑发送量 MiB／卡</th><th>本方案 MiB／卡</th></tr></thead><tbody>
+<tr><td>dY Dispatch</td><td>336</td><td><strong>173.25</strong>（含 5.25 MiB scale）</td></tr>
+<tr><td>选择输入重算 X 重传</td><td>336</td><td>336，BF16</td></tr>
+<tr><td>dX Combine</td><td>336</td><td>336，BF16</td></tr>
+<tr><td>三条流合计</td><td>1008</td><td><strong>845.25，减少 16.15%</strong></td></tr>
+</tbody></table></div>
+<p>dY 单方向减少 48.44%。表中是各卡逻辑单向发送量：不将发送和接收再相加，不含 padding、索引、协议、概率和确认请求，也不是链路实测。假设均匀 rank 分布，排除 self 时乘 63/64；只算 8 机×8 卡的跨服务器部分时乘 7/8。真实分布与对齐另测。未启用输入重算时不能套用这张三流合计表。</p>
+<p>每行 scale 仅 224 B，若拆为大量独立 GET，请求数和完成等待可能抵消少字节的收益。记录实际 WQE／CQ、聚合跨度与 quiet 等待；比较分 plane 批量拉取和行内打包时，把打包／拆包成本一并计入。512 B 不作为所有请求的统一硬性对齐，遵守具体 SDK 合同并统计真实 padding。</p>
+<p>若另行选择压缩 X 重传或 dX Combine，需要对应的量化、还原／求和逻辑和独立数值合同；本文的实现与字节表均不包含这些改动，不混用不同方案的压缩收益。</p>
+
+<h2 id="validation">8. 验证与验收</h2>
+<ul>
+<li><strong>协议：</strong>EP2／EP8／EP64 覆盖均衡与随机路由、重复 token、空专家、冷专家、非 32 行尾块、多 microbatch；验证 Q／scale 的 token 对齐、字节一致、代际、可见性与复用，旧 BF16 路径不变。</li>
+<li><strong>算子：</strong>融合任务输出先与“同一版本 AntiMxQuant → 相同 column-only provider”的独立参考比较。检查 FP8、E8M0 的实际打包布局与零／极值／NaN／Inf 语义；此前 64 rank 的独立反量化检查不代替这些覆盖。</li>
+<li><strong>梯度：</strong>固定原始 dY，比较前向输出、dX、dW1、dW2、dp 和共享梯度，记录相对 L2、余弦和最大绝对误差；分别对比原 BF16 Dispatch 和行 FP8→DQ→列量化参考，区分新增量化误差与协议错误。容差沿用训练规范，不为通过测试临时放宽。</li>
+<li><strong>单层性能：</strong>相同 T/H/I/K、每卡 6 专家、共享／概率／重算配置；报告完整模块与实际核心 kernel，逐调用先取所有 rank 最大值，再取 P50／P95。稳态计时关闭采集，联合采集另跑，不把打点膨胀算进性能收益。</li>
+<li><strong>流水：</strong>分别记录源量化、数据／scale GET、融合反量化列量化、dA′／dW2、X 重传与尾部。检查新增 AIV 工作是否挤占通信、激活重算或 Cube 供数；少 48.44% dY 字节不代表反向加速 48.44%。</li>
+<li><strong>整网：</strong>回到同一 PanGu shape、序列与 FSDP AG／RS 配置，验证 loss、梯度、峰值显存和整步 MFU。当前定位用反向入口 AR 保留，避免把入口对齐变化混入结果；重算和量化恢复不增加有用 FLOPs 分子。</li>
+</ul>
+
+<h2>9. 源码与证据定位</h2>
+<ul>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/modules/mega_moe/backends/mxfp8/execution.py">modules/mega_moe/backends/mxfp8/execution.py</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/modules/mega_moe/backends/mxfp8/graph.py">modules/mega_moe/backends/mxfp8/graph.py</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/modules/mega_moe/backends/mxfp8/recompute.py">modules/mega_moe/backends/mxfp8/recompute.py</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/modules/mega_moe/backends/mxfp8/input_pipeline.py">modules/mega_moe/backends/mxfp8/input_pipeline.py</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/modules/mega_moe/backends/mxfp8/launch_contract.py">modules/mega_moe/backends/mxfp8/launch_contract.py</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/ops/common/mega_moe/indexed_dispatch.h">ops/common/mega_moe/indexed_dispatch.h</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/ops/common/mega_moe/adapters/arch35/quantization/mxfp8_quant_x_row.h">ops/common/mega_moe/adapters/arch35/quantization/mxfp8_quant_x_row.h</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/experimental/_mega_moe.py">experimental/_mega_moe.py</a></li>
+<li><a href="/home/ma-user/work/z00883912/hyper-multicore-profile-unfenced/hyper_multicore/ops/common/mega_moe/mxfp8_worker.h">ops/common/mega_moe/mxfp8_worker.h</a></li>
+<li><a href="../../ops-nn/quant/anti_mx_quant/docs/aclnnAntiMxQuant.md">AntiMxQuant 接口文档</a>与<a href="../../ops-nn/quant/anti_mx_quant/op_kernel/arch35/anti_mx_quant_tail_axis.h">设备实现</a></li>
+<li><a href="../../pangu_fsdp_1f1b_minimal_demo/artifacts/ep64_dispatch_semantic_20261130/code/dispatch_codec.py">旧 Dispatch 原型反量化调用</a></li>
+<li><a href="../../pangu_fsdp_1f1b_minimal_demo/artifacts/ep64_dispatch_semantic_20261130/results/direct_fp8_cann/rank00_cann_dequant_preflight.json">旧原型 rank0 的反量化参考校验</a>（同目录共 64 rank）</li>
+</ul>
+<p class="meta">同名 JSON 保存 shape、字节计算、目标数据流与源码摘要。当前结论：独立 AntiMxQuant 与旧原型有依据；新的反向低精协议和融合任务仍待实现及 NPU 验收。</p>
+</main></body></html>
