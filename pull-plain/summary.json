@@ -1,0 +1,353 @@
+{
+  "audit": {
+    "train/forward:x_row": 8,
+    "train/forward:x_row_scale": 8,
+    "train/forward:activation_row": 8,
+    "train/forward:activation_row_scale": 8,
+    "train/forward:gate_up": 8,
+    "train/forward:output": 8,
+    "train/forward:x_col": 8,
+    "train/forward:x_col_scale": 8,
+    "train/forward:activation_col": 8,
+    "train/forward:activation_col_scale": 8,
+    "train/backward:activation_col": 8,
+    "train/backward:activation_col_scale": 8,
+    "train/backward:x_col": 8,
+    "train/backward:x_col_scale": 8,
+    "train/backward:dy_row": 8,
+    "train/backward:dy_row_scale": 8,
+    "train/backward:du_row": 8,
+    "train/backward:du_row_scale": 8,
+    "train/backward:dy_col": 8,
+    "train/backward:dy_col_scale": 8,
+    "train/backward:du_col": 8,
+    "train/backward:du_col_scale": 8,
+    "train/backward:da": 8,
+    "train/backward:dx": 8,
+    "train/backward:dw1": 8,
+    "train/backward:dw2": 8,
+    "Y": 8,
+    "dX": 8,
+    "dP": 8,
+    "routed_dW1": 8,
+    "routed_dW2": 8,
+    "shared_dW1": 8,
+    "shared_dW2": 8,
+    "no_grad/forward:x_row": 8,
+    "no_grad/forward:x_row_scale": 8,
+    "no_grad/forward:activation_row": 8,
+    "no_grad/forward:activation_row_scale": 8,
+    "no_grad/forward:gate_up": 8,
+    "no_grad/forward:output": 8,
+    "no_grad_Y": 8
+  },
+  "ranks": 8,
+  "bitwise": true,
+  "training": {
+    "forward": {
+      "dual": {
+        "p50_ms": 3.414130449295044,
+        "p95_ms": 4.480391812324523,
+        "round_p50_ms": [
+          3.412722945213318,
+          3.416010022163391,
+          3.4160109758377075,
+          3.4126185178756714,
+          3.417368531227112,
+          3.411773443222046,
+          3.403735041618347,
+          3.414898991584778,
+          3.4137039184570312,
+          3.408972978591919,
+          3.409175992012024,
+          3.4201200008392334
+        ]
+      },
+      "single": {
+        "p50_ms": 3.4174755811691284,
+        "p95_ms": 4.522012376785279,
+        "round_p50_ms": [
+          3.418053984642029,
+          3.4174904823303223,
+          3.4169700145721436,
+          3.4128090143203735,
+          3.419492483139038,
+          3.4204829931259155,
+          3.4164990186691284,
+          3.4183285236358643,
+          3.416294574737549,
+          3.416851043701172,
+          3.4184645414352417,
+          3.4205645322799683
+        ]
+      },
+      "p50_delta_pct": 0.09797902932429103,
+      "p95_delta_pct": 0.9289492125725829,
+      "rounds_single_faster": 0
+    },
+    "backward": {
+      "dual": {
+        "p50_ms": 5.627005100250244,
+        "p95_ms": 5.6368766784667965,
+        "round_p50_ms": [
+          5.626789331436157,
+          5.629703044891357,
+          5.625629425048828,
+          5.627088785171509,
+          5.630089521408081,
+          5.62886643409729,
+          5.625979423522949,
+          5.627017974853516,
+          5.625463485717773,
+          5.625550985336304,
+          5.629201889038086,
+          5.626891613006592
+        ]
+      },
+      "single": {
+        "p50_ms": 5.626278400421143,
+        "p95_ms": 5.6377746820449826,
+        "round_p50_ms": [
+          5.630865097045898,
+          5.62389349937439,
+          5.6259284019470215,
+          5.625275135040283,
+          5.625524997711182,
+          5.627986431121826,
+          5.628803491592407,
+          5.625761985778809,
+          5.62377142906189,
+          5.623483657836914,
+          5.6289215087890625,
+          5.627004146575928
+        ]
+      },
+      "p50_delta_pct": -0.012914504539351945,
+      "p95_delta_pct": 0.01593087146321004,
+      "rounds_single_faster": 8
+    },
+    "step": {
+      "dual": {
+        "p50_ms": 9.038742542266846,
+        "p95_ms": 10.105563592910766,
+        "round_p50_ms": [
+          9.037245750427246,
+          9.042446613311768,
+          9.040297985076904,
+          9.03361463546753,
+          9.041664600372314,
+          9.040352821350098,
+          9.025936603546143,
+          9.040783405303955,
+          9.038973808288574,
+          9.036842823028564,
+          9.037812232971191,
+          9.040774822235107
+        ]
+      },
+      "single": {
+        "p50_ms": 9.04161548614502,
+        "p95_ms": 10.15127878189087,
+        "round_p50_ms": [
+          9.045652389526367,
+          9.042871952056885,
+          9.039554595947266,
+          9.033978462219238,
+          9.044792175292969,
+          9.045634269714355,
+          9.04253339767456,
+          9.038005352020264,
+          9.03588056564331,
+          9.036877632141113,
+          9.042693614959717,
+          9.043147563934326
+        ]
+      },
+      "p50_delta_pct": 0.03178477387468792,
+      "p95_delta_pct": 0.4523764415492293,
+      "rounds_single_faster": 3
+    }
+  },
+  "trace": {
+    "dual": {
+      "forward": {
+        "SharedQuantX": {
+          "workers": 32,
+          "start_us": 11.281,
+          "end_us": 55.212,
+          "span_us": 43.931,
+          "worker_p50_us": 43.424499999999995,
+          "worker_time_sum_us": 1387.421
+        },
+        "SharedUp": {
+          "workers": 32,
+          "start_us": 62.965,
+          "end_us": 173.757,
+          "span_us": 110.79200000000002,
+          "worker_p50_us": 109.5995,
+          "worker_time_sum_us": 3505.803
+        },
+        "SharedSwigluQuant": {
+          "workers": 32,
+          "start_us": 179.72099999999998,
+          "end_us": 263.883,
+          "span_us": 84.162,
+          "worker_p50_us": 76.78800000000001,
+          "worker_time_sum_us": 2466.427
+        },
+        "SharedDown": {
+          "workers": 32,
+          "start_us": 267.901,
+          "end_us": 333.213,
+          "span_us": 65.31200000000001,
+          "worker_p50_us": 53.32,
+          "worker_time_sum_us": 1710.679
+        }
+      },
+      "backward": {
+        "SharedQuantDy": {
+          "workers": 32,
+          "start_us": 12.928,
+          "end_us": 56.763999999999996,
+          "span_us": 43.836,
+          "worker_p50_us": 43.1265,
+          "worker_time_sum_us": 1379.294
+        },
+        "SharedDw2": {
+          "workers": 32,
+          "start_us": 67.461,
+          "end_us": 139.19400000000002,
+          "span_us": 71.73300000000002,
+          "worker_p50_us": 70.24600000000001,
+          "worker_time_sum_us": 1967.581
+        },
+        "SharedDa": {
+          "workers": 32,
+          "start_us": 143.287,
+          "end_us": 214.24599999999998,
+          "span_us": 70.95899999999997,
+          "worker_p50_us": 56.705,
+          "worker_time_sum_us": 1809.675
+        },
+        "SharedSwigluGradQuant": {
+          "workers": 32,
+          "start_us": 217.783,
+          "end_us": 414.849,
+          "span_us": 197.066,
+          "worker_p50_us": 178.9665,
+          "worker_time_sum_us": 5739.877
+        },
+        "SharedDw1": {
+          "workers": 32,
+          "start_us": 439.866,
+          "end_us": 571.6600000000001,
+          "span_us": 131.79400000000004,
+          "worker_p50_us": 113.83449999999999,
+          "worker_time_sum_us": 3656.458
+        },
+        "SharedDx": {
+          "workers": 32,
+          "start_us": 575.7370000000001,
+          "end_us": 790.789,
+          "span_us": 215.0519999999999,
+          "worker_p50_us": 108.18549999999999,
+          "worker_time_sum_us": 3502.295
+        }
+      }
+    },
+    "single": {
+      "forward": {
+        "SharedQuantX": {
+          "workers": 32,
+          "start_us": 10.430000000000001,
+          "end_us": 31.162,
+          "span_us": 20.732,
+          "worker_p50_us": 19.779000000000003,
+          "worker_time_sum_us": 625.852
+        },
+        "SharedUp": {
+          "workers": 32,
+          "start_us": 40.482,
+          "end_us": 151.80100000000002,
+          "span_us": 111.31900000000002,
+          "worker_p50_us": 110.404,
+          "worker_time_sum_us": 3528.7509999999997
+        },
+        "SharedSwigluQuant": {
+          "workers": 32,
+          "start_us": 156.282,
+          "end_us": 242.42000000000002,
+          "span_us": 86.138,
+          "worker_p50_us": 77.5265,
+          "worker_time_sum_us": 2490.069
+        },
+        "SharedDown": {
+          "workers": 32,
+          "start_us": 246.774,
+          "end_us": 312.29499999999996,
+          "span_us": 65.52099999999999,
+          "worker_p50_us": 53.34,
+          "worker_time_sum_us": 1710.464
+        },
+        "SharedQuantXCol": {
+          "workers": 32,
+          "start_us": 2115.685,
+          "end_us": 2145.276,
+          "span_us": 29.590999999999894,
+          "worker_p50_us": 23.142,
+          "worker_time_sum_us": 743.043
+        }
+      },
+      "backward": {
+        "SharedQuantDy": {
+          "workers": 32,
+          "start_us": 12.274000000000001,
+          "end_us": 56.719,
+          "span_us": 44.44500000000001,
+          "worker_p50_us": 43.6555,
+          "worker_time_sum_us": 1396.73
+        },
+        "SharedDw2": {
+          "workers": 32,
+          "start_us": 67.089,
+          "end_us": 139.333,
+          "span_us": 72.24400000000001,
+          "worker_p50_us": 69.9495,
+          "worker_time_sum_us": 1971.343
+        },
+        "SharedDa": {
+          "workers": 32,
+          "start_us": 142.963,
+          "end_us": 203.21,
+          "span_us": 60.247000000000014,
+          "worker_p50_us": 58.8905,
+          "worker_time_sum_us": 1884.408
+        },
+        "SharedSwigluGradQuant": {
+          "workers": 32,
+          "start_us": 206.926,
+          "end_us": 398.387,
+          "span_us": 191.461,
+          "worker_p50_us": 177.7825,
+          "worker_time_sum_us": 5718.994
+        },
+        "SharedDw1": {
+          "workers": 32,
+          "start_us": 435.306,
+          "end_us": 571.841,
+          "span_us": 136.53499999999997,
+          "worker_p50_us": 115.58500000000001,
+          "worker_time_sum_us": 3690.413
+        },
+        "SharedDx": {
+          "workers": 32,
+          "start_us": 575.6560000000001,
+          "end_us": 789.52,
+          "span_us": 213.86399999999992,
+          "worker_p50_us": 107.54249999999999,
+          "worker_time_sum_us": 3484.522
+        }
+      }
+    }
+  }
+}
