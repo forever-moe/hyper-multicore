@@ -37,44 +37,88 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
   static constexpr uint32_t TILING_IDX = DIAGNOSTIC_IDX + 1;
 
 #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
+  // Keep this mixed entry inline. Only the vector implementation prepares source rows.
   __aicore__ inline void PrepareTasks(const ReadyHandshakeMeta &meta, bool has_ready, DiagnosticMode mode,
                                       CycleTraceRecorder &recorder) {
     using namespace MulticoreMx;
     const auto launch = Launch();
-    const bool push = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION ||
-        launch->version == MX_INDEXED_MXFP8_BACKWARD_PUSH_VERSION;
-    const bool backward = IsQuantizedBackward(launch->version);
-    if (!push && !backward && launch->version != MX_INDEXED_MXFP8_DISPATCH_VERSION) {
+#ifdef HMC_MX_INDEXED_BACKWARD
+    const bool quantize = IsQuantizedBackward(launch->version);
+#else
+    const bool quantize = launch->version == MX_INDEXED_MXFP8_PUSH_VERSION ||
+                          launch->version == MX_INDEXED_MXFP8_DISPATCH_VERSION;
+#endif
+    if (!quantize && !launch->replay_ready) {
       if (has_ready) WaitForDeviceReady(meta);
       return;
     }
 #ifndef __DAV_CUBE__
-    if (worker_id_ % VECTOR_WORKER_STRIDE == 0) return;
-    const uint32_t local_ready = launch->source_quant_event;
-    if (local_ready == 0 || local_ready + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
     const bool profile = isTaskProfileMode(mode) || mode == DiagnosticMode::WAVE_PROFILE;
-    const bool leader = worker_id_ == ReadyLeader();
-    const bool overlap_ready = push && has_ready && core_num > 1;
-    if (overlap_ready && leader) {
-      // Receive buffers and counters are ready independently of source quantization.
-      ProfileDeviceReady(meta, true, profile, recorder);
-    } else {
-      const uint32_t lane = worker_id_ / VECTOR_WORKER_STRIDE - overlap_ready;
+    const bool math = worker_id_ % VECTOR_WORKER_STRIDE == 0;
+#ifdef HMC_MX_INDEXED_BACKWARD
+    if (math && launch->replay_ready) {
       const uint64_t start = profile ? recorder.Now() : 0;
-      QuantizeSourceRows(input_list, launch, lane, core_num - overlap_ready);
-      if (profile) recorder.Record(backward ? 0x10012 : 0x1000E, PROFILE_TASK_INVALID_ID, 0,
-                                   PROFILE_DESC_INVALID_ID, start, recorder.Now());
-      TriggerEvent(local_ready);
+      PrepareReplayRows(input_list, launch, worker_id_ / VECTOR_WORKER_STRIDE, core_num);
+      if (profile) recorder.Record(0x10014, PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+      TriggerEvent(launch->replay_ready);
     }
-    if (push || leader || !has_ready) {
-      const uint64_t start = profile ? recorder.Now() : 0;
-      WaitForDependency(local_ready);
-      if (profile) recorder.Record(backward ? 0x10013 : 0x10011, PROFILE_TASK_INVALID_ID, 0,
-                                   PROFILE_DESC_INVALID_ID, start, recorder.Now());
-    }
-    if (has_ready && !(overlap_ready && leader)) ProfileDeviceReady(meta, leader, profile, recorder);
+#endif
+    if (quantize && !launch->source_quant_event) AscendC::Trap();
+    if (math && !launch->shared_x_event) return;
+    PrepareDispatch(meta, has_ready, profile, recorder);
 #endif
   }
+
+#ifndef __DAV_CUBE__
+  __aicore__ inline void PublishSharedRows(uint32_t event) { TriggerEvent(event); }
+
+  __aicore__ inline void QuantizeDispatch(bool overlap_ready, bool profile, CycleTraceRecorder &recorder) {
+    const auto launch = Launch();
+    const bool shared = launch->shared_x_event != 0;
+    const uint32_t lane = shared ? worker_id_ - (overlap_ready && worker_id_ > ReadyLeader())
+                                 : worker_id_ / VECTOR_WORKER_STRIDE - overlap_ready;
+    const uint32_t workers = (shared ? vector_num : core_num) - overlap_ready;
+    const uint64_t start = profile ? recorder.Now() : 0;
+    MulticoreMx::QuantizeSourceRows(input_list, launch, lane, workers, *this);
+    if (profile) recorder.Record(MulticoreMx::IsQuantizedBackward(launch->version) ? 0x10012 : 0x1000E,
+                                 PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    TriggerEvent(launch->source_quant_event);
+  }
+
+  __aicore__ inline void WaitForSourceRows(bool profile, CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx;
+    const auto launch = Launch();
+    if (launch->source_quant_event) {
+      const uint64_t start = profile ? recorder.Now() : 0;
+      WaitForDependency(launch->source_quant_event);
+      if (profile) recorder.Record(IsQuantizedBackward(launch->version) ? 0x10013 : 0x10011,
+                                   PROFILE_TASK_INVALID_ID, 0, PROFILE_DESC_INVALID_ID, start, recorder.Now());
+    }
+    // Pull publishes both sources together. Push waits for X only on replay tasks.
+    if (launch->replay_ready && !IsIndexedPush(launch->version)) WaitForDependency(launch->replay_ready);
+  }
+
+  __aicore__ inline void PrepareDispatch(const ReadyHandshakeMeta &meta, bool has_ready, bool profile,
+                                         CycleTraceRecorder &recorder) {
+    using namespace MulticoreMx;
+    const auto launch = Launch();
+    const bool push = IsIndexedPush(launch->version);
+    const bool leader = worker_id_ == ReadyLeader();
+    const uint32_t local_ready = launch->source_quant_event;
+    const bool overlap_ready = local_ready && push && has_ready && core_num > 1;
+    const bool early_leader = overlap_ready && leader;
+    // Push exposes its receive counters before local source quantization finishes.
+    if (early_leader) {
+      ProfileDeviceReady(meta, true, profile, recorder);
+    } else if (local_ready) {
+      if (local_ready + ATOMIC_ADD_VALUE_LEN > runtime_event_capacity) AscendC::Trap();
+      QuantizeDispatch(overlap_ready, profile, recorder);
+      if (worker_id_ % VECTOR_WORKER_STRIDE == 0) return;
+    }
+    if (push || leader || !has_ready) WaitForSourceRows(profile, recorder);
+    if (has_ready && !early_leader) ProfileDeviceReady(meta, leader, profile, recorder);
+  }
+#endif
 #endif
 
 #if defined(HMC_MX_INDEXED_FORWARD) && !defined(__DAV_CUBE__)
@@ -945,7 +989,7 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
         if (completion_event != EVENT_INVALID_ID) TriggerEvent(completion_event + expert);
         continue;
       }
-      bool wait_readers = replay && !wave_quantized_dy_;
+      bool wait_readers = replay && !wave_quantized_dy_ && !Launch()->replay_slot;
       PollDispatchFix(ring);
       if (end - begin == 1) {
         const auto route = routes + begin;
@@ -1023,7 +1067,10 @@ class MxTaskWorker : public KernelWorkerBase<MxTaskWorker, VectorWorkerPolicy::A
 #if defined(HMC_MX_INDEXED_FORWARD) || defined(HMC_MX_INDEXED_BACKWARD)
     if (push_credits != nullptr) {
       RunWavePush(state, ring, queue, dispatch_end, push_credits, false);
-      if (replay_event != EVENT_INVALID_ID) RunWavePush(state, ring, queue, dispatch_end, push_credits, true);
+      if (replay_event != EVENT_INVALID_ID) {
+        if (Launch()->replay_ready) WaitForDependency(Launch()->replay_ready);
+        RunWavePush(state, ring, queue, dispatch_end, push_credits, true);
+      }
     } else
 #endif
     {
@@ -1192,6 +1239,8 @@ __aicore__ inline void RunMegaMoeMxfp8(GM_ADDR buffers, GM_ADDR runtime, GM_ADDR
       (wave && (launch->buffer_count < 3 || operands != launch->buffer_count - 2)) ||
       !MulticoreMx::IsMxLaunchTopologyValid(launch->ep, launch->experts) ||
       !MulticoreRuntime::usesExplicitWorkerQueues(runtime)) AscendC::Trap();
+  if (launch->replay_slot && (!Backward || !indexed || launch->replay_slot +
+      (MulticoreMx::IsIndexedPush(launch->version) ? 5 : 7) > operands)) AscendC::Trap();
   if (launch->unpermute_event != 0 &&
       (Backward || launch->unpermute_top_k == 0 || launch->unpermute_top_k > 512 ||
        launch->hidden <= 0 || launch->local_tokens <= 0 || launch->unpermute_ub_bytes == 0 ||

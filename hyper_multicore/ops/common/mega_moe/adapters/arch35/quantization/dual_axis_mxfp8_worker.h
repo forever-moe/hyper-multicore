@@ -261,7 +261,7 @@ __aicore__ static __attribute__((noinline)) void ExecuteMxQuantTask(
     AscendC::Trap();
     return;
   }
-  const bool requantize = IsQuantizedBackward(launch->version) &&
+  const bool requantize = (IsQuantizedBackward(launch->version) || launch->replay_slot) &&
       task.task_type == MulticoreRuntime::TaskType::TASK_MX_QUANT && task.num_inputs == 4;
   const uint32_t group_slot = backward || requantize ? 2 : 1;
   AscendC::GlobalTensor<uint64_t> records;

@@ -575,6 +575,14 @@ def test_mxfp8_token_wave():
         dist.destroy_process_group()
 
 
+def _roundtrip_input_rows(x):
+    """Decode the CANN row representation independently of the replay kernel."""
+    row, scale, _, _ = _quantize(x.detach())
+    blocks = row.cpu().float().reshape(*x.shape[:-1], -1, 32)
+    exponents = scale.cpu().float().reshape(*blocks.shape[:-1], 1) - 127
+    return (blocks * torch.exp2(exponents)).reshape_as(x).to(x).requires_grad_()
+
+
 def test_mxfp8_token_wave_indexed_push():
     """Compare the complete indexed Push combination against the expert policy."""
     from tests.common.multicore._mega_moe_utils import start_shmem_lifetime, write_evidence
@@ -607,7 +615,11 @@ def test_mxfp8_token_wave_indexed_push():
         counts = torch.bincount(ids, minlength=num_experts).to(device=device, dtype=torch.int32)
         ids = ids.view(tokens, top_k).to(device)
         results = []
-        for policy, split, lookahead in (("two_expert_pipeline", None, 8), ("token_wave", 256, None)):
+        for policy, split, lookahead, replay in (
+            ("two_expert_pipeline", None, 8, "bf16"),
+            ("token_wave", 256, None, "bf16"),
+            ("token_wave", 256, None, "mxfp8"),
+        ):
             scheduler = MegaMoeSchedulerOptions(policy=policy, queue_ready_lookahead=lookahead, prioritize_routed=True,
                                                 prioritize_shared={"forward": "down", "backward": "dx"})
             with closing(MegaMoeExperts(
@@ -620,17 +632,26 @@ def test_mxfp8_token_wave_indexed_push():
                     dispatch_mode="push", dispatch_split=128, combine_split=128, compute_split=split,
                     udma_dual_qp=True, pair_peer_puts=False, forward_dispatch_dtype="mxfp8",
                     fuse_token_permute=True, fuse_token_unpermute=True, fuse_backward_epilogue=True,
-                    scheduler=scheduler),
+                    scheduler=scheduler, input_replay_dtype=replay, shared_single_axis=replay == "mxfp8"),
             )) as layer:
                 values = _outputs_and_grads(layer, x, ids, probs, dy, counts, weights[:2], weights[2:])
+                if policy == "two_expert_pipeline":
+                    # An already rounded X yields the same routed FC1 input. BF16 replay
+                    # preserves those rounded values for the reference dW1.
+                    rounded = _roundtrip_input_rows(x)
+                    reference_dw1 = _outputs_and_grads(
+                        layer, rounded, ids, probs, dy, counts, weights[:2], weights[2:])[3].cpu()
                 with torch.no_grad():
                     output = layer(x, ids, probs, tokens_per_expert=counts, expert_weights=weights[:2],
                                    shared_expert_weights=weights[2:])
                 results.append(tuple(value.detach().cpu() for value in (*values, output)))
 
-        expected, actual = results
+        expected, actual, low = results
         checks = _compare_outputs(actual[:-1], expected[:-1])
         checks.append(compare_bytes("no_grad", actual[-1], expected[-1]))
+        reference = (*expected[:3], reference_dw1, *expected[4:])
+        checks.extend(compare_bytes("replay_" + name, value, ref)
+                      for name, value, ref in zip((*_OUTPUT_NAMES, "no_grad"), low, reference, strict=True))
         assert all(check["bitwise"] for check in checks), (rank, checks)
         write_evidence({"rank": rank, "status": "passed", "checks": checks})
     finally:

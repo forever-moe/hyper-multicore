@@ -348,7 +348,9 @@ source 容量、调度行数与实际 owner 接收量分别维护：source/返�
 首次分配或需要扩容时，准备流先生成元数据并完成校验，调用流再准备工作区和发布输入。
 索引 Dispatch 在准备流上临时保存排序结果，工作区重新绑定后将供 Dispatch 使用的索引记录和目录复制到对称存储。
 
-MXFP8 前向索引 Dispatch 由 AIV1 在 kernel 内先按本地 token 做行量化，将数据和 scale 写入对称源区。
+MXFP8 前向索引 Dispatch 在 kernel 内按本地 token 做行量化。共享 BMM1 可复用行表示时，
+数学和通信 AIV 共同分行，Push 的 Ready 发起核除外。每个共享 Tile 在行数据和原始 scale 写完后
+独立发布本地信用，BMM1 仍受共享调度的路由完成条件约束。通信就绪另计，Pull 还需完成 scale 打包。
 本地量化完成后沿用 Pull 的跨 rank 就绪握手。每个 AIV1 预取其负责的全部远端索引，
 完成一片的数据、scale 和概率后发布同一个 Dispatch 信用，供 GMM1 消费。
 反向从保存的原始 BF16 输入重算列量化数据，前向只分配 GMM1 所需的行量化接收区。
@@ -432,9 +434,14 @@ CPU 检查不能证明设备端数值或通信进展；验证结果应限定到�
 
 ### Pull 输入恢复与反向接收缓冲复用
 
-BF16 Dispatch 下，MXFP8 Pull 的输入重算接收端复用本次反向的 BF16 dY 缓冲。
+X 和 dY 都以 BF16 传输时，MXFP8 Pull 的输入重算接收端复用本次反向的 BF16 dY 缓冲。
 同一专家的全部 dY 双轴量化任务完成后，才允许恢复输入 GET 覆盖该专家的接收区；后续 dA 和 dW2 读取独立的量化存储。
 MXFP8 Dispatch 直接写入独立的 dY 行量化存储，dA 和 `RequantizeDyCol` 都由 Dispatch 解锁。后者在 UB 内反量化并列量化。
+低精输入重算保留前向保存的 BF16 X 和路由，不跨层保留 MXFP8 行表示。共享全量重算可提供当前调用的行数据和 scale。
+Push 直接读取本地行数据。独立量化时，只有 X 的发送等待 AIV0 完成，dY 仍可先行。
+Pull 将 X 放入按计划行数偏移的对称源区，按实际行数生成压紧的 scale。dY 和 X 使用互不重叠的压紧区，
+共同通过一次入口握手发布。接收端用 `RequantizeXCol` 完成解码与列量化，不落地完整的 BF16 中间张量。
+
 每个通信 owner 按 dY GET、输入恢复 GET、Combine 的顺序执行。恢复 GET 为 dW1 提供输入。
 路由优先关闭时，权重梯度等待全 rank 的路由 dX 与输入恢复量化。
 路由优先生效时，Cube 先选窗口中就绪的 dA 或 dX，再从独立的候选区选择就绪的 dW1 或 dW2。

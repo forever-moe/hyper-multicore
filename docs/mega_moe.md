@@ -498,6 +498,8 @@ GC 时机不一致或仍有反向图会延后回收；持续保持活模型/图�
 | `shared_compute_split` | `None` | 共享专家的计算 Tile 行数。显式值为 64 的正整数倍，用于带共享专家的 `token_wave`。设置对应方向为共享全量优先时，使用受支持的 Dense 行块。 |
 | `fuse_token_permute` | `False` | 显式开启 MXFP8 前向输入和反向输出梯度的索引 Dispatch。启用输入重算时，反向输入恢复也复用同一份索引。 |
 | `fuse_token_unpermute` | `False` | 显式开启 MXFP8 前向输出在 MegaMoE kernel 内的 token 顺序还原。 |
+| `backward_dispatch_dtype` | `"bf16"` | 反向 dY 的通信格式。设为 `"mxfp8"` 可能改变路由 dW2。 |
+| `input_replay_dtype` | `"bf16"` | 输入重算时 X 的通信格式。设为 `"mxfp8"` 可能改变路由 dW1。 |
 | `forward_dispatch_dtype` | `"bf16"` | 前向输入 Dispatch 的载荷精度。`"mxfp8"` 要求 `ascend950` 的 MXFP8、UDMA、索引 Dispatch 和输入重算。支持 Pull 和 Push。 |
 | `scheduler` | `None` | 可选 `MegaMoeSchedulerOptions`，保留硬件适用的默认调度。 |
 
@@ -571,6 +573,12 @@ Profiler 在每个执行远端读取的 AIV1 上显示一次 `Dispatch_IndexPref
 前向优先调度终点为 `down` 时，列量化进入共享候选队列。其他配置下列量化留在 AIV0 队尾。
 前向推理只生成 X 和激活的行表示。共享梯度的 `dY` 和 `dU` 继续做双轴量化。
 
+启用 MXFP8 前向 Dispatch 时，若开启共享单轴量化、共享全量重算或无需反向，
+共享 BMM1 直接读取源 rank 的行量化输入和原始 scale。此时 AIV0 和 AIV1 共同执行 `QuantXRow`，
+共享调度中的 `quant_x` 不再单独生成行量化任务。仅优先到 `quant_x` 不会提前执行 BMM1，
+要让 BMM1 参与优先调度需将前向终点至少设为 `up`。
+关闭单轴量化且反向要保存共享 X 列表示时，仍执行共享双轴量化。
+
 ### MXFP8 Dispatch
 
 在已启用设备路由的 `ascend950` UDMA 环境中，整专家和 Token Wave 均可配置 MXFP8 前向通信。
@@ -584,21 +592,33 @@ tuning_options = MegaMoeTuningOptions(
     fuse_token_permute=True,
     forward_dispatch_dtype="mxfp8",
     backward_dispatch_dtype="mxfp8",
+    input_replay_dtype="mxfp8",
 )
 ```
 
 源 rank 对原始输入做一次行量化，Dispatch 搬运 E4M3FN 数据及每 32 个元素对应的 E8M0 scale。
-接收端 GMM1 直接消费这两份数据。Combine 和反向输入重算使用 BF16 载荷，
-反向输入重算随后生成权重梯度所需的列量化数据。激活重算、前向 Unpermute 和反向 epilogue 可分别配置。
+接收端 GMM1 直接消费这两份数据。Combine 保持 BF16。激活重算、前向 Unpermute 和反向 epilogue 可分别配置。
 `MegaMoeTuningOptions.backward_dispatch_dtype` 默认为 `"bf16"`。设置 `"mxfp8"` 需要同时启用上述正向低精 Dispatch 和 FC2 前加权，
 支持 Push 和 Pull。Dispatch 搬运行量化的 `dY`，路由 `dA` 直接读取行表示。
 `RequantizeDyCol` 在 UB 中反量化并列量化，供路由 `dW2` 使用，因此 `dW2` 可能与 BF16 Dispatch 有数值差异。
-共享专家继续读取原始 `dY`，输入重算和 `dX` Combine 沿用 BF16 通信。
+共享专家继续读取原始 `dY`。
+
+`input_replay_dtype` 单独控制反向输入重算时重传的 X，默认值 `"bf16"` 保留原有数值路径。
+设置 `"mxfp8"` 需要 `forward_dispatch_dtype="mxfp8"` 及其前置条件。
+可分别开关 X 和 dY 的低精通信，无需融合共享专家或开启激活重算。
+全量重算共享专家时复用重算 BMM1 的行量化输入，其余场景由 AIV0 在反向入口做行量化。
+接收端 `RequantizeXCol` 在 UB 内解码行数据，再按本地专家的 token 顺序做列量化。
+相对 BF16 重传，额外的行量化舍入可能改变路由 `dW1`。共享专家的列表示仍按本 rank 原始 token 生成。
+调度器的 `input_replay_quant` 只控制列量化排队顺序，不改变通信精度。
+
+每 32 个 X 元素的通信载荷由 BF16 的 64 字节降至 33 字节，含 1 字节 scale。
+Push 需要在发送端按分片压紧 scale，接收端还需解码。若原有通信已被计算掩盖，
+额外处理可能增加端到端耗时，建议按实际 EP 规模和路由分布对比后再开启。
 
 使用 `dispatch_mode="push"` 时，跨 rank 的 Ready 由首个通信 AIV 发起，其余通信 AIV 并行执行
 `QuantXRow`。索引 PUT 同时等待接收区 Ready 和本 rank 的行量化完成。设备 MetaData 生成稳定排序的行号与路由概率，
 发送端直接读取这份本地记录，合并连续地址段，沿用 Dispatch 的双 QP 分流。每个分片在数据、scale 和概率写入完成后才通知接收端。
-反向复用前向保留在发送端的记录，输入重算的 `X` 沿用 BF16 PUT。
+反向复用前向保留在发送端的记录，输入重算的 `X` 按 `input_replay_dtype` 发送，不重复发送概率。
 独立的 `X` 对称接收区随工作区复用，容量为实际分配的接收行数 × `hidden_size` × 2 字节，
 并和 `dY` 接收区同时存活。显式配置 SHMEM Heap 上限时须计入这段空间。
 
@@ -606,7 +626,7 @@ tuning_options = MegaMoeTuningOptions(
 Push 在原分片内由发送核按索引压紧 scale。
 Pull 在源端量化时按稳定路由槽位保存 scale，由接收端直接读取该分片的连续区间。
 Pull 的压紧区复用对称源缓冲区，位于两段 token-major 数据之后，
-容量为计划 token 数 × `top_k` × `hidden_size / 32` 字节。源 rank 发布 Ready 时行量化和 scale 压紧都已完成。
+每种低精载荷各占计划 token 数 × `top_k` × `hidden_size / 32` 字节。源 rank 发布 Ready 时行量化和 scale 压紧都已完成。
 
 ### 前向 Unpermute
 
@@ -728,7 +748,7 @@ tuning = MegaMoeTuningOptions(
 `forward_dispatch_dtype` 设为 `"mxfp8"`。前向 Dispatch 发送 MXFP8 X 和 scale。
 在 FC2 前加权时再将 `backward_dispatch_dtype` 设为 `"mxfp8"`，可发送行量化后的 dY 和 scale。
 Tile 的 dY、scale 和概率到齐后即可启动 dA。dW2 等同一专家的 dY 列重量化和激活恢复完成，
-输入重放继续发送 BF16 X。
+输入重放的 X 由 `input_replay_dtype` 控制，dW1 仍按专家等待列量化结果。
 
 512 行计算 Tile 由最多两个 256 行 Cube M 块执行。短尾按实际行数执行，
 反向输入梯度按 Tile 回传，权重梯度仍按专家归约。稀疏采集见[诊断指南](diagnostics.md#采集配置)。

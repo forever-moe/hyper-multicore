@@ -286,6 +286,10 @@ class MegaMoeExperts(MulticoreModule):
             dispatch_dtype != "mxfp8" or not numerics.apply_probs_before_fc2
         ):
             raise ValueError('MXFP8 backward Dispatch requires indexed MXFP8 forward Dispatch and FC2 preweighting')
+        if tuning.input_replay_dtype not in ("bf16", "mxfp8"):
+            raise ValueError('input_replay_dtype must be "bf16" or "mxfp8"')
+        if tuning.input_replay_dtype == "mxfp8" and dispatch_dtype != "mxfp8":
+            raise ValueError('MXFP8 input replay requires MXFP8 forward Dispatch')
         specification = {
             'recompute': recompute,
             "device_route_capacity_factor": device_route,
@@ -316,6 +320,7 @@ class MegaMoeExperts(MulticoreModule):
             "fuse_token_unpermute": tuning.fuse_token_unpermute,
             "forward_dispatch_dtype": dispatch_dtype,
             "backward_dispatch_dtype": backward_dtype,
+            "input_replay_dtype": tuning.input_replay_dtype,
             "precision": precision,
             "hot_replica": planner is not None,
             "planner_key": planner_key,

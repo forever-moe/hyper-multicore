@@ -193,7 +193,8 @@ class Resources(_MegaMoeExecutionResources):
                 raise ValueError(f"Pull receive capacity must be in [1, {limit}]")
             capacity = limit
         shared_key = None if shared_tilings is None else (
-            shared_tilings.rows, self.spec.shared_single_axis and shared_tilings.backward is not None)
+            shared_tilings.rows, (self.spec.shared_single_axis or self.spec.forward_dispatch_dtype == "mxfp8")
+            and shared_tilings.backward is not None)
         key = (coverage, capacity, shared_key)
         plan = self._plans.get(key)
         need_backward = shared_tilings is None or shared_tilings.backward is not None

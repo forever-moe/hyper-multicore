@@ -134,6 +134,9 @@ class MegaMoeTuningOptions:
         backward_dispatch_dtype: Experimental routed dY transport format. Defaults to "bf16".
             "mxfp8" requires MXFP8 forward Dispatch and FC2 pre-weighting. It uses the received row
             values for dA and requantizes them along the column axis for dW2, changing dW2 numerics.
+        input_replay_dtype: Routed X transport during input recomputation, independent of dY.
+            "mxfp8" requires MXFP8 forward Dispatch. Requantizing received rows for dW1
+            changes routed dW1 numerics. Defaults to "bf16".
         device_route_token_bound: Common maximum input rows per EP rank for variable-length
             device routing. Requires indexed MXFP8 Push. The bound times Top-K, aligned
             to 128 rows, must cover the most heavily loaded destination.
@@ -158,3 +161,4 @@ class MegaMoeTuningOptions:
     shared_single_axis: bool = False
     shared_compute_split: int | None = None
     device_route_token_bound: int | None = None
+    input_replay_dtype: Literal["bf16", "mxfp8"] = "bf16"
