@@ -399,7 +399,7 @@ def test_forward_uses_injected_planner_after_count_exchange():
 
     try:
         with (
-            patch.object(expert, "_prepare_forward_inputs", return_value=(hidden, False, None)),
+            patch.object(expert, "_prepare_forward_inputs", return_value=(hidden, roots, None)),
             patch.object(expert, "_get_execution_resources", return_value=owner),
             patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
             patch.object(replay, "route_record", return_value=(None, False)),

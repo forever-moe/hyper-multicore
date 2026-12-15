@@ -209,6 +209,9 @@ class MegaMoeWorkspace:
     transport_engine: str = "mte"
     source_buffer: Any | None = None
     expert_buffer: Any | None = None
+    mx_receive_views: tuple[torch.Tensor, torch.Tensor] | None = field(default=None, init=False, repr=False)
+    shared_forward_scratch: tuple[tuple[int, int, Any], dict[str, torch.Tensor]] | None = field(
+        default=None, init=False, repr=False)
     input_replay_buffer: Any | None = None
     routed_buffer: Any | None = None
     dispatch_indices: Any | None = None
@@ -308,10 +311,12 @@ class MegaMoeWorkspace:
         """Bind validated replacement Tensors without allocating or running collectives."""
         targets = _bound_workspace_allocations(spec, dtype, receive_capacity)
         self.probability_views = None
+        self.mx_receive_views = None
         self.source_buffer = None
         self.expert_buffer = None
         for tensor, (field_name, _) in zip(tensors, targets):
             setattr(self, field_name, tensor)
+        self.shared_forward_scratch = None
         self.completion_stream = None
         self.dispatch_mode = spec.dispatch_mode
         self.dtype = dtype
@@ -475,16 +480,17 @@ class MegaMoeWorkspace:
         with self._access(), self.lock:
             self._wait_for_completion(stream)
 
-    def claim(self) -> None:
+    def claim(self, *, stream: Any = None) -> None:
         """Claim serial storage without re-waiting on its own stream."""
         with self._access(), self.lock:
             if self.closing:
                 raise RuntimeError("cannot claim a closing MegaMoe workspace.")
             if self.in_use:
                 raise RuntimeError("MegaMoe execution resources do not support concurrent calls.")
-            self.lease_stream = (torch.npu.current_stream(self.device)
-                                 if getattr(self.device, "type", None) == "npu" else None)
-            self._wait_for_completion(self.lease_stream)
+            if stream is None and getattr(self.device, "type", None) == "npu":
+                stream = torch.npu.current_stream(self.device)
+            self._wait_for_completion(stream)
+            self.lease_stream = stream
             self.in_use = True
 
     def release(self, *, stream: Any = None) -> None:
@@ -503,6 +509,7 @@ class MegaMoeWorkspace:
     def _free_symmetric_tensors(self) -> None:
         """Free each unique SHMEM allocation and invalidate its tensor view."""
         self.probability_views = None
+        self.mx_receive_views = None
         if self.closing:
             remaining = tuple(tensor is not None for tensor in (
                 self.source_buffer, self.expert_buffer, self.input_replay_buffer, self.routed_buffer,
@@ -537,6 +544,7 @@ class MegaMoeWorkspace:
 
     def _free_local_tensors(self) -> None:
         """Release local-only workspaces after all queued kernels complete."""
+        self.shared_forward_scratch = None
         for field_name in ("gmm_workspace", "swiglu_grad_workspace"):
             tensor = getattr(self, field_name)
             if tensor is None:

@@ -1,8 +1,12 @@
 """Backward must resolve freshly gathered physical storage on the original root."""
+from types import SimpleNamespace
+import weakref
+
 import pytest
 import torch
 
 from hyper_multicore.modules.mega_moe.backends.mxfp8.autograd import MXFP8ForwardState, execute_mxfp8_experts
+from hyper_multicore.modules.mega_moe.backends.mxfp8.backend import prepare_weights
 from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
 
 
@@ -46,6 +50,7 @@ def test_fresh_physical_root_in_backward_and_no_grad_retention(row_only):
             self.retained = retained
             assert w1.col_data.data_ptr() == roots[0].col_data.data_ptr()
             assert w1.row_data is None
+            self.forward_view = weakref.ref(w1.col_data)
             return MXFP8ForwardState(hidden.clone(), (), None)
 
         def backward(self, grad, saved, metadata, w1, w2, shared):
@@ -58,9 +63,11 @@ def test_fresh_physical_root_in_backward_and_no_grad_retention(row_only):
                 assert weight.col_data is None and weight.col_scale is None
             return grad, torch.zeros_like(probs), *(torch.zeros_like(root) for root in roots), None
 
+    layer = SimpleNamespace(local_experts=1, hidden_size=64, intermediate_size=64)
     execution = Execution()
-    y = execute_mxfp8_experts(x, *roots, None, probs, shapes, execution)
+    y = execute_mxfp8_experts(x, None, probs, prepare_weights(layer, roots, x), execution)
     assert execution.retained
+    assert execution.forward_view() is None
     for root, shape in zip(roots, shapes):
         physical(root, shape)
         if row_only:
@@ -72,7 +79,7 @@ def test_fresh_physical_root_in_backward_and_no_grad_retention(row_only):
         physical(root, shape)
         root.row_data = root.row_scale = None
     with torch.no_grad():
-        execute_mxfp8_experts(x, *roots, None, probs, shapes, execution)
+        execute_mxfp8_experts(x, None, probs, prepare_weights(layer, roots, x), execution)
     assert not execution.retained
 
 
@@ -112,8 +119,9 @@ def test_routed_up_offload_restores_only_the_saved_gmm1_output():
             assert saved[1] is restored
             return grad, torch.zeros_like(probs), None, None, None
 
+    layer = SimpleNamespace(local_experts=1, hidden_size=64, intermediate_size=64)
     execution = Execution()
-    y = execute_mxfp8_experts(x, *roots, None, probs, shapes, execution, routed_up_offload=offload)
+    y = execute_mxfp8_experts(x, None, probs, prepare_weights(layer, roots, x), execution, routed_up_offload=offload)
     assert len(offloaded) == 1 and offloaded[0] is up
     assert y.grad_fn.saved_tensors[1] is None
     y.sum().backward(retain_graph=True)
@@ -121,5 +129,5 @@ def test_routed_up_offload_restores_only_the_saved_gmm1_output():
     assert restores == [True]
     assert torch.equal(x.grad, torch.full_like(x, 2))
     with torch.no_grad():
-        execute_mxfp8_experts(x, *roots, None, probs, shapes, execution, routed_up_offload=offload)
+        execute_mxfp8_experts(x, None, probs, prepare_weights(layer, roots, x), execution, routed_up_offload=offload)
     assert len(offloaded) == 1

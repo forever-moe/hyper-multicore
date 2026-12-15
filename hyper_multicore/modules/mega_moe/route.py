@@ -108,7 +108,6 @@ class PreparedTopKRoute:
     routed_tokens: torch.Tensor | None
     unpermute_mapping: torch.Tensor
     tokens_per_expert: torch.Tensor
-    received_counts: torch.Tensor
     metadata: RouteMetadata
     maximum_received_slots: int = 0
     execution_resources: Any = field(default=None, repr=False, compare=False)
@@ -119,6 +118,12 @@ class PreparedTopKRoute:
     launch_scratch: torch.Tensor | None = field(default=None, repr=False, compare=False)
     indexed_dispatch: bool = False
     dispatch_records: torch.Tensor | None = None
+    caller_stream: Any = field(default=None, repr=False, compare=False)
+
+    @property
+    def received_counts(self) -> torch.Tensor:
+        """View row counts by source rank and local expert only when requested."""
+        return self.metadata.combine_size.reshape(-1, self.metadata.group_list.numel())
 
 
 _record_metadata_stream = RouteMetadata.record_stream
@@ -586,7 +591,6 @@ def prepare_topk_route(
         routed_tokens=routed_tokens,
         unpermute_mapping=unpermute_mapping,
         tokens_per_expert=counts,
-        received_counts=received_counts,
         maximum_received_slots=maximum_received_slots,
         metadata=metadata,
     )
@@ -1031,10 +1035,8 @@ def _finalize_dynamic_route(
             metadata = replace(metadata, local_num_tokens=tokens, plan_tokens=plan_tokens)
         if host_rows is not None:
             _cache_host_route(workspace, spec, host_rows, summary, metadata, device)
-    received_counts = metadata.combine_size.reshape(spec.ep_size, spec.local_experts)
     return PreparedTopKRoute(
         routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
-        received_counts=received_counts,
         maximum_received_slots=maximum,
         metadata=metadata,
     )
@@ -1139,12 +1141,14 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
                     or (workspace.source_buffer is None if pull else workspace.expert_capacity < capacity))
     invalid_preparation = autograd_mask & (_INVALID_WEIGHT_MASK | _SHARED_TILING_ERROR_MASK)
     single_stream = spec.ep_size > 1 and not needs_growth and not invalid_preparation
+    # Only a steady Push on the current device stays on the caller stream through workspace release.
+    reuse_caller = single_stream and indexed_dispatch and not pull and hidden.device.index == torch.npu.current_device()
     stream_scope = (nullcontext(caller) if single_stream else _bounded_route_side_stream(
         workspace, caller, hidden.device, (hidden, ids, flat_ids, supplied_counts, probabilities),
     ))
     scratch_bytes, local = 0, None
     with stream_scope as stream:
-        with torch.npu.stream(stream):
+        with (nullcontext() if reuse_caller else torch.npu.stream(stream)):
             if indexed_dispatch:
                 mapping = torch.empty_like(flat_ids, dtype=torch.int32)
             # The existing device validation also checks that every source uses the same row layout.
@@ -1222,10 +1226,10 @@ def _prepare_bounded_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: to
     # is read back just to bypass that small kernel.
     return PreparedTopKRoute(
         routed_tokens=permuted[0], unpermute_mapping=permuted[1], tokens_per_expert=counts,
-        received_counts=metadata.combine_size.reshape(spec.ep_size, spec.local_experts),
         maximum_received_slots=capacity, metadata=metadata, forward_preparation=prepared,
         local_preparation=local, launch_scratch=launch_scratch,
-        indexed_dispatch=indexed_dispatch, dispatch_records=records)
+        indexed_dispatch=indexed_dispatch, dispatch_records=records,
+        caller_stream=caller if reuse_caller else None)
 
 
 def _prepare_parallel_route(hidden: torch.Tensor, ids: torch.Tensor, flat_ids: torch.Tensor,
