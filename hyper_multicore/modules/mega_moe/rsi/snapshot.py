@@ -55,12 +55,45 @@ def snapshot(host, spec, ranges):
     return plan
 
 
+def _place_replay(queues, roles, count):
+    """Mirror the builder's paired AIV placement for offline predictions only."""
+    vectors = [q for q in queues if q["kind"] == "aiv"]
+    for math, comm in zip(vectors[::2], vectors[1::2]):
+        # AIV1 first drains both Dispatch stages, then borrowed gradients and deferred columns.
+        candidates = comm.get("candidate_tasks", [])
+        borrowed = [t for t in candidates if roles[t][0] == "swiglu_grad_quant"]
+        if not borrowed or len(candidates) != comm["candidate_ready_depth"]:
+            raise ValueError("RSI replay placement needs a full borrowed gradient window")
+        columns = [t for t in math["tasks"] + candidates if roles[t][0] == "restore_input_quant"]
+        if not columns or len(columns) + len(borrowed) > 256:
+            raise ValueError("Unsupported replay window")
+        slots = {t for t in columns}
+        main = [t for t in math["tasks"] if t not in slots]
+        late = [t for t in columns if roles[t][1] >= count]
+        for expert in range(count):
+            anchor = max(i for i, t in enumerate(main) if roles[t] == ("swiglu_grad_quant", expert))
+            main[anchor + 1:anchor + 1] = [t for t in columns if roles[t][1] == expert]
+        math["tasks"] = main
+        depth = len(main) - len(math.get("candidate_tasks", [])) - len(math.get("fifo_candidate_tasks", []))
+        if depth > 256:
+            raise ValueError("RSI replay placement requires a fully visible math window")
+        math["queue_ready_lookahead"] = depth
+        first = comm["tasks"].index(candidates[0])
+        comm["candidate_tasks"] = borrowed + late
+        comm["candidate_ready_depth"] = len(borrowed) + len(late)
+        comm["tasks"] = comm["tasks"][:first] + borrowed + late + comm.get("fifo_candidate_tasks", [])
+
+
 def compile_queues(plan, policy):
     """Use the same transformations for prediction and installation."""
     model = plan["target"]
     policy.validate(model["num_experts"] // model["ep_size"])
     roles = {int(t): (v["stage"], v["expert"]) for t, v in plan["tasks"].items()}
-    return [reorder(q, roles, policy, plan["schedule"]["phase"]) for q in plan["queues"]]
+    phase = plan["schedule"]["phase"]
+    queues = [dict(q) for q in plan["queues"]]
+    if phase == "backward" and policy.early_replay_quant_experts is not None:
+        _place_replay(queues, roles, policy.early_replay_quant_experts)
+    return [reorder(q, roles, policy, phase) for q in queues]
 
 
 def _install(cfg, queues):

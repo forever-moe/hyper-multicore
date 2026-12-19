@@ -33,6 +33,7 @@ from .recompute import MegaMoeRecomputeOptions
 
 if TYPE_CHECKING:
     from hyper_multicore.experimental import PhaseScheduleOptions
+    from .rsi.policy import Policy
 
 
 _COMMUNICATION_SPLIT = 128
@@ -144,6 +145,8 @@ class MegaMoeSpec:
     early_replay_quant_experts: int = 0
     forward_schedule: PhaseScheduleOptions | None = None
     backward_schedule: PhaseScheduleOptions | None = None
+    offline_policy: Policy | None = None
+    schedule_dump_dir: str | None = None
 
     @property
     def dynamic_tokens(self) -> bool:
@@ -398,4 +401,6 @@ def bind_mega_moe_spec(
         early_replay_quant_experts=specification.get("early_replay_quant_experts", 0),
         forward_schedule=specification.get("forward_schedule"),
         backward_schedule=specification.get("backward_schedule"),
+        offline_policy=specification.get("offline_policy"),
+        schedule_dump_dir=specification.get("schedule_dump_dir"),
     )

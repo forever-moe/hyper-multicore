@@ -422,7 +422,10 @@ class MegaMoeExperts(MulticoreModule):
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)
         if schedule_path is not None:
-            specification["offline_policy"] = load_policy(schedule_path, specification)
+            policy = load_policy(schedule_path, specification)
+            specification["offline_policy"] = policy
+            if policy.early_replay_quant_experts is not None:
+                specification["early_replay_quant_experts"] = policy.early_replay_quant_experts
         if schedule_dump_dir is not None:
             if precision != "mxfp8" or compute_split is not None:
                 raise ValueError("Schedule snapshots require whole-expert MXFP8")

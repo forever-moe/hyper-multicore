@@ -27,7 +27,7 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.vector_schedule import (
     finalize_backward_vector_schedule, task_ranges,
 )
 from hyper_multicore.modules.mega_moe.rsi.policy import Policy, load_policy, target
-from hyper_multicore.modules.mega_moe.rsi.snapshot import finalize, snapshot
+from hyper_multicore.modules.mega_moe.rsi.snapshot import compile_queues, finalize, snapshot
 from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 
@@ -89,3 +89,21 @@ def test_load_policy(tmp_path):
         file.write_text(json.dumps({**doc, **override}))
         with pytest.raises(ValueError):
             load_policy(file, vars(spec))
+
+
+@pytest.mark.parametrize("count", [1, 4, 8])
+def test_replay_prediction_matches_host(count):
+    """The simulator's projection must equal the normal input-replay builder on every lane."""
+    spec = _spec()
+
+    def plan(selected):
+        host = fuse_input_replay(build_mxfp8_runtime(selected, forward=False), selected)
+        host = finalize_backward_vector_schedule(host, selected)
+        return snapshot(host, selected, task_ranges(host.graph))
+
+    original = plan(spec)
+    predicted = compile_queues(original, Policy(early_replay_quant_experts=count))
+    actual = plan(replace(spec, early_replay_quant_experts=count))
+    assert predicted == actual["queues"]
+    assert actual["tasks"] == original["tasks"]
+    assert actual["event_triggers"] == original["event_triggers"]

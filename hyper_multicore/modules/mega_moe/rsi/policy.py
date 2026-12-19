@@ -27,12 +27,16 @@ class Policy:
     gradient_lead: int | None = None
     weight_order: str = "default"
     cube_window: int | None = None
+    early_replay_quant_experts: int | None = None
 
     def validate(self, experts):
         """Reject unknown modes, Boolean integers and offsets outside the local pipeline."""
         for lead in (self.forward_lead, self.backward_lead, self.gradient_lead):
             if lead is not None and (type(lead) is not int or not 0 <= lead < experts):
                 raise ValueError("RSI lead must be an integer smaller than the local expert count")
+        count = self.early_replay_quant_experts
+        if count is not None and (type(count) is not int or not 1 <= count <= experts):
+            raise ValueError("RSI early replay count must be in [1, local experts]")
         if self.weight_order not in ("default", "dw1", "dw2"):
             raise ValueError("RSI weight_order must be default, dw1 or dw2")
         if self.cube_window is not None and (type(self.cube_window) is not int or not 1 <= self.cube_window <= 256):
@@ -75,6 +79,14 @@ def load_policy(path, specification):
     except TypeError as exc:
         raise ValueError("Invalid RSI policy fields") from exc
     policy.validate(specification["num_experts"] // specification["ep_size"])
+    if policy.cube_window is not None and policy.cube_window < (specification["ready_depth"] or 0):
+        raise ValueError("RSI cannot narrow the Cube ready window")
+    if policy.early_replay_quant_experts is not None:
+        phase = specification["backward_schedule"]
+        if not (specification["recompute"].permute and specification["prioritize_routed"]
+                and specification["early_replay_quant_experts"] and specification["backward_dispatch_dtype"] == "bf16"
+                and phase and phase.vector.comm_aiv_work_sharing == "swiglu_grad_quant"):
+            raise ValueError("RSI replay placement requires routed BF16 dY replay and gradient sharing")
     return policy
 
 
