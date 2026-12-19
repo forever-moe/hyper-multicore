@@ -14,6 +14,7 @@
 # ============================================================================
 """Counterfactual replay of explicit queues using rank-local service measurements."""
 from collections import Counter, defaultdict
+from copy import copy
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import ceil
@@ -138,14 +139,27 @@ class Simulator:
             for event in self.deps[tid]:
                 self.consumers[event].append(tid)
         self.fixed, self.delays = _boundaries(sample, self.consumers)
+        self.dispatch = {t["trigger_event"] for t in sample.tasks.values() if t["stage"] in DISPATCH}
+        self.transport_scale = 1.0
         self.signals = {i: task["trigger_event"] for i, task in sample.tasks.items()
                         if task["trigger_event"] in self.consumers and task["trigger_event"] not in self.fixed}
         self.suffix = max(0, sample.measured_us - max(sum(s) for s in sample.spans.values()))
 
+    def with_transport_scale(self, scale: float) -> "Simulator":
+        """Stress the transport stages and observed remote boundaries together."""
+        result = copy(self)
+        result.fixed = {e: t * scale if e in self.dispatch else t for e, t in self.fixed.items()}
+        result.delays = {e: t * scale for e, t in self.delays.items()}
+        result.transport_scale = scale
+        return result
+
     def run(self, policy: Policy, *, poll_us: float = 10, cost_scale: dict | None = None) -> Replay:
         """Dispatch on completion and wake idle workers when their events become visible."""
         queues = compile_queues(self.sample.plan, policy)
-        state = _State(self, queues, poll_us, cost_scale or {})
+        scales = dict.fromkeys((*DISPATCH, "combine"), self.transport_scale)
+        if cost_scale:
+            scales.update(cost_scale)
+        state = _State(self, queues, poll_us, scales)
         return state.execute()
 
 

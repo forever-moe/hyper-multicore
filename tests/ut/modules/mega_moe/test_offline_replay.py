@@ -131,3 +131,19 @@ def test_route_annotation_and_plan_identity(tmp_path):
     args["rsi"] = {"plan_id": "example", "shared_rows": 128}
     trace.write_text(json.dumps(data))
     assert Sample.load(path, trace).workload["shared_rows"] == 128
+
+
+def test_transport_scenarios(tmp_path):
+    """Remote readiness moves under stress. The measured baseline stays immutable."""
+    sample = _sample(tmp_path)
+    sample.tasks[2]["stage"] = "dispatch"
+    original = Simulator(sample)
+    slow = original.with_transport_scale(1.1)
+    assert slow.fixed[1] == pytest.approx(28.6)
+    assert slow.run(Policy()).spans[2][1] == pytest.approx(28.6)
+    assert original.run(Policy()).spans[2][1] == 26
+    results = evaluate([sample], transport_variation=0.1)
+    assert len(results["ranked"][0]["scenarios"]) == 2
+    assert results["diagnostics"][0]["measured"]["AIV0"]["busiest_us"] == 26
+    with pytest.raises(ValueError, match="variation"):
+        evaluate([sample], transport_variation=1)

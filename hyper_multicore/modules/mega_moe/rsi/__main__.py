@@ -37,6 +37,8 @@ def main() -> None:
     parser.add_argument("--invocation", type=int, help="Select one invocation ID per trace")
     parser.add_argument("--output", type=Path, required=True, help="New directory for this evaluation")
     parser.add_argument("--margin-us", type=float, default=0, help="Minimum saving above simulation noise")
+    parser.add_argument("--transport-variation", type=float, default=0,
+                        help="Require gains with faster and slower transport, e.g. 0.1 for ±10%%")
     parser.add_argument("--proposals", type=Path, help="JSON array of policy objects instead of the default sweep")
     parser.add_argument("--trial", nargs=2, action="append", metavar=("PLAN", "TRACE"),
                         help="Held-out measurements in the same order as --sample")
@@ -48,7 +50,7 @@ def main() -> None:
         parser.error("margin must be finite and non-negative")
     if bool(args.trial) != bool(args.schedule) or (args.trial and len(args.trial) != len(args.sample)):
         parser.error("provide --schedule and one --trial per sample")
-    if args.trial and (args.feedback or args.proposals or args.margin_us):
+    if args.trial and (args.feedback or args.proposals or args.margin_us or args.transport_variation):
         parser.error("feedback, proposals and margin are search options")
     samples = [Sample.load(*paths, args.invocation) for paths in args.sample]
     if args.trial:
@@ -60,7 +62,8 @@ def main() -> None:
         print(json.dumps(records["windows"], indent=2))
         return
     proposals = None if args.proposals is None else [Policy(**p) for p in read_json(args.proposals)]
-    results = evaluate(samples, proposals, margin_us=args.margin_us, history=map(read_json, args.feedback))
+    results = evaluate(samples, proposals, margin_us=args.margin_us, history=map(read_json, args.feedback),
+                       transport_variation=args.transport_variation)
     chosen = results["selected"]
     replay = Simulator(samples[0]).run(Policy(**chosen))
     args.output.mkdir(parents=True)

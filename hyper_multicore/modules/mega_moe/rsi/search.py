@@ -19,7 +19,7 @@ from dataclasses import asdict
 from statistics import median
 
 from .policy import Policy
-from .profile import Sample
+from .profile import Sample, worker
 from .replay import Simulator
 from .snapshot import compile_queues
 
@@ -130,9 +130,66 @@ def _uncertainty(samples, history):
     return median(errors) if errors else 0
 
 
+def _stress(models, ranked, variation):
+    """Re-evaluate against each scenario's own baseline without fitting to trial data."""
+    for row in ranked:
+        row["scenarios"] = []
+    if not variation:
+        return
+    for factor in (1 - variation, 1 + variation):
+        alternate = [model.with_transport_scale(factor) for model in models]
+        reference = [model.run(Policy()) for model in alternate]
+        for row in ranked:
+            try:
+                stats = _candidate(alternate, reference, Policy(**row["policy"]))
+                row["scenarios"].append({
+                    "scale": factor, "median_saved_us": stats["median_saved_us"],
+                    "worst_saved_us": stats["worst_saved_us"],
+                })
+            except ValueError as error:
+                row["scenarios"].append({"scale": factor, "error": str(error)})
+
+
+def _stable(row, margin):
+    return all("error" not in r and r["median_saved_us"] > margin and r["worst_saved_us"] >= -margin
+               for r in [row, *row["scenarios"]])
+
+
+def _resources(spans, owners, elapsed):
+    groups = defaultdict(lambda: defaultdict(float))
+    for tid, (_, duration) in spans.items():
+        kind, core = owners[tid]
+        group = "Cube" if kind == "aic" else f"AIV{core % 2}"
+        groups[group][core] += duration
+    return {group: {"workers": len(times), "busiest_us": max(times.values()),
+                    "service_fraction": sum(times.values()) / (len(times) * elapsed)}
+            for group, times in groups.items()}
+
+
+def _diagnose(sample, result):
+    """Summarize resource balance and critical work without exporting task timings again."""
+    lanes = {i: worker(q) for q in sample.plan["queues"] for i in q["tasks"]}
+    stages = defaultdict(float)
+    for tid in result.critical_path():
+        stages[sample.tasks[tid]["stage"]] += result.spans[tid][1]
+    report = {
+        **sample.labels, "measured": _resources(sample.spans, lanes, sample.measured_us),
+        "predicted": _resources(result.spans, result.owners, result.end_us),
+        "critical_service_us": dict(stages),
+    }
+    if sample.workload:
+        local = sample.plan["target"]["num_experts"] // sample.plan["target"]["ep_size"]
+        received = sample.workload["combine_rows"]
+        report["rows_per_expert"] = [sum(received[i::local]) for i in range(local)]
+        report["sent_rows"] = sum(sample.workload["dispatch_rows"])
+    return report
+
+
 def evaluate(samples: list[Sample], candidates: Iterable[Policy] | None = None, *,
-             margin_us: float = 0, history: Iterable[dict] = ()) -> dict:
+             margin_us: float = 0, history: Iterable[dict] = (), transport_variation: float = 0) -> dict:
     """Rank policies, preserving the default when the advantage is below replay uncertainty."""
+    if not 0 <= transport_variation < 1:
+        raise ValueError("Transport variation must be in [0, 1)")
     if not samples:
         raise ValueError("Missing baseline samples")
     first = samples[0].plan
@@ -157,12 +214,15 @@ def evaluate(samples: list[Sample], candidates: Iterable[Policy] | None = None, 
                 raise
             rejected.append({"policy": describe(policy), "reason": str(error)})
     ranked.sort(key=lambda row: (-row["median_saved_us"], -row["worst_saved_us"], len(row["policy"])))
-    best = next((r for r in ranked if r["median_saved_us"] > margin and r["worst_saved_us"] >= -margin), None)
+    _stress(models, ranked, transport_variation)
+    selected = next((r["policy"] for r in ranked if _stable(r, margin)), {})
+    diagnostics = [_diagnose(model.sample, model.run(Policy(**selected)) if selected else original)
+                   for model, original in zip(models, reference)]
     return {
         "version": 1, "target": first["target"], "phase": samples[0].labels["phase"],
         "rank_count": len({s.labels["rank"] for s in samples}), "margin_us": margin,
         "replay_error_us": median(residuals), "holdout_error_us": holdout,
-        "selected": best["policy"] if best else {}, "ranked": ranked, "rejected": rejected,
+        "selected": selected, "ranked": ranked, "rejected": rejected, "diagnostics": diagnostics,
     }
 
 

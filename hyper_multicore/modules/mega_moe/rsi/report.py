@@ -91,6 +91,27 @@ def _timeline(events, end):
     return f'<div>{legend}</div><svg viewBox="0 0 1510 {len(slots)*9+30}">{"".join(rows)}</svg>'
 
 
+def _stress_summary(row):
+    if not row["scenarios"]:
+        return "—"
+    return " / ".join(f'{probe["scale"]:.2f}× {probe["median_saved_us"]:.1f}' if "error" not in probe
+                      else "infeasible" for probe in row["scenarios"])
+
+
+def _service_summary(diagnostic):
+    """Compare scheduled work and the busiest worker for each physical group."""
+    rows = []
+    for lane in ("Cube", "AIV0", "AIV1"):
+        if lane not in diagnostic["measured"]:
+            continue
+        fields = []
+        for key in ("measured", "predicted"):
+            numbers = diagnostic[key][lane]
+            fields.append(f'<td>{numbers["service_fraction"]:.1%}</td><td>{numbers["busiest_us"]:.1f}</td>')
+        rows.append(f'<tr><td>{lane}</td>{"".join(fields)}</tr>')
+    return "".join(rows)
+
+
 def write_report(directory: Path, sample: Sample, replay: Replay, results: dict) -> None:
     """Render the first reference and its prediction on a common time axis."""
     plots = []
@@ -103,7 +124,8 @@ def write_report(directory: Path, sample: Sample, replay: Replay, results: dict)
         plots.append(f"<h2>{label} · {elapsed / 1000:.3f} ms</h2>" + _timeline(events, end))
     rows = "".join(f'<tr><td>{escape(json.dumps(row["policy"]))}</td>'
                    f'<td>{row["median_saved_us"]:.1f}</td><td>{row["worst_saved_us"]:.1f}</td>'
-                   f'<td>{row["median_rank_saved_us"]:.1f}</td></tr>' for row in results["ranked"])
+                   f'<td>{row["median_rank_saved_us"]:.1f}</td><td>{_stress_summary(row)}</td></tr>'
+                   for row in results["ranked"])
     html = f"""<!doctype html><meta charset="utf-8"><title>MegaMoE offline schedule</title>
 <style>body{{font:16px system-ui;margin:3% auto;width:94%;max-width:1600px;color:#18324b}}
 table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:7px;border-bottom:1px solid #dae4ee}}
@@ -115,7 +137,12 @@ Selection margin {results["margin_us"]:.1f} μs. Empty policy retains the origin
 <p>Measured service times and fixed Dispatch arrival estimates feed a rank-local queue model.
 Combine uses the observed residual delay. Network contention and end-to-end training gains require measurement.</p>
 <table><tr><th>Policy</th><th>Median slowest rank saving (μs)</th><th>Worst saving (μs)</th>
-<th>Median rank saving (μs)</th></tr>{rows}</table>
+<th>Median rank saving (μs)</th><th>Transport scale / median saving (μs)</th></tr>{rows}</table>
+<h2>First sample · worker queues</h2>
+<p>Service share counts scheduled task time across participating workers over the window.
+It excludes queue waits and fixed stages. It is not a hardware utilization counter.</p>
+<table><tr><th>Group</th><th>Measured share</th><th>Max service (μs)</th>
+<th>Predicted share</th><th>Max service (μs)</th></tr>{_service_summary(results["diagnostics"][0])}</table>
 <p>First sample · {escape(str(sample.labels))}. Horizontal axis in ms. Hover over a task for timing.</p>
 {"".join(plots)}"""
     (directory / "comparison.html").write_text(html, encoding="utf-8")
