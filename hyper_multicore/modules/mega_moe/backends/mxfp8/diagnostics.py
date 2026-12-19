@@ -367,12 +367,41 @@ def _token_wave_annotation_capture(buffers, host, spec, direction):
                    resolve_task_index=lambda task_id: int(host.config.all_tasks[task_id].task_index))
 
 
+def _annotate_schedule(trace, *, workload):
+    """Attach the sample once, without duplicating route arrays on every task."""
+    first = next(event for event in trace['traceEvents'] if event['ph'] == 'X')
+    first['args']['rsi'] = workload
+
+
+def _capture_schedule(granularity, *, plan_id, hidden, dispatch, combine, shared_rows):
+    """Read the retained route descriptors at profiler drain, after the existing fence."""
+    del granularity
+
+    def _rows(sizes):
+        return [size // hidden for size in sizes.cpu().tolist()]
+
+    data = {'plan_id': plan_id, 'shared_rows': shared_rows, 'dispatch_rows': _rows(dispatch),
+            'combine_rows': _rows(combine)}
+    return partial(_annotate_schedule, workload=data)
+
+
+def _schedule_capture(buffers, host, spec):
+    # These descriptors are immutable per forward/backward pair. Retain just the two
+    # size planes, never the full list of activation and workspace tensors.
+    graph = host.graph
+    return partial(_capture_schedule, plan_id=host.schedule_id, hidden=spec.hidden_size,
+                   dispatch=buffers[graph.get_op('dispatch').param_positions[3]],
+                   combine=buffers[graph.get_op('combine').param_positions[3]], shared_rows=host.shared_rows)
+
+
 def profile_mx_launch(buffers: Sequence[Any], runtime: Any, events: Any,
-                      direction: str, prepare: Callable, launch: Callable, *, scope=None) -> None:
+                      direction: str, prepare: Callable, launch: Callable, *, scope: dict | None = None) -> None:
     """Submit the graph through the shared diagnostic lifecycle."""
     parameters = mx_profile_bindings(buffers, runtime.runtime, events)
     capture = (_token_wave_annotation_capture(buffers, runtime.host, runtime.spec, direction)
                if runtime.wave is not None else None)
+    if runtime.host.schedule_id is not None:
+        capture = _schedule_capture(buffers, runtime.host, runtime.spec)
     with runtime.diagnostics.launch(
             parameters, direction=direction, event_counters=events, tags=scope,
             capture_trace_annotation=capture) as call:

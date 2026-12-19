@@ -21,7 +21,7 @@ import pytest
 from hyper_multicore.modules.mega_moe.rsi.policy import Policy
 from hyper_multicore.modules.mega_moe.rsi.profile import INVALID, Sample
 from hyper_multicore.modules.mega_moe.rsi.replay import Simulator, windows
-from hyper_multicore.modules.mega_moe.rsi.search import compare, evaluate
+from hyper_multicore.modules.mega_moe.rsi.search import compare, evaluate, feedback as paired_feedback
 
 
 def test_worker_windows():
@@ -81,7 +81,16 @@ def test_event_threshold_and_holdout(tmp_path):
     assert result.waits == [(("aic", 0), 6, 20, 3)]
     assert evaluate([sample])["selected"] == {}
     trial = replace(sample, measured_us=33)
-    feedback = compare({"target": sample.plan["target"], "policy": {}}, sample, trial)
+    schedule = {"version": 1, "target": sample.plan["target"], "policy": {}}
+    feedback = compare(schedule, sample, trial)
+    result = paired_feedback(schedule, [sample], [trial])
+    assert evaluate([sample], history=[result])["margin_us"] == 4
+    with pytest.raises(ValueError, match="Feedback scope"):
+        evaluate([sample], history=[{**result, "ranks": [1]}])
+    with pytest.raises(ValueError, match="Duplicate rank"):
+        evaluate([sample, sample])
+    with pytest.raises(ValueError, match="workload"):
+        compare(schedule, sample, replace(trial, workload={"shared_rows": 19}))
     assert feedback["measured_gain_us"] == -4
     assert feedback["predicted_gain_us"] == 0
     with pytest.raises(ValueError, match="Unpaired"):
@@ -101,3 +110,24 @@ def test_profile_integrity(tmp_path):
     (tmp_path / "manifest.json").write_text(json.dumps({"metadata": {"droppedRecordCount": 1}}))
     with pytest.raises(ValueError, match="dropped"):
         Sample.load(tmp_path / "plan.json", path)
+
+
+def test_route_annotation_and_plan_identity(tmp_path):
+    """Pair by plan fingerprint and reject missing per-invocation metadata on new snapshots."""
+    _sample(tmp_path)
+    path = tmp_path / "plan.json"
+    trace = tmp_path / "trace.json"
+    plan = json.loads(path.read_text())
+    plan.update(capture="route_rows", plan_sha256="example")
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="Missing RSI"):
+        Sample.load(path, trace)
+    data = json.loads(trace.read_text())
+    args = data["traceEvents"][0]["args"]
+    args["rsi"] = {"plan_id": "other"}
+    trace.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="different worker"):
+        Sample.load(path, trace)
+    args["rsi"] = {"plan_id": "example", "shared_rows": 128}
+    trace.write_text(json.dumps(data))
+    assert Sample.load(path, trace).workload["shared_rows"] == 128

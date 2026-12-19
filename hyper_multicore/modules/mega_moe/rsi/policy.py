@@ -66,6 +66,14 @@ def _unique(pairs):
     return obj
 
 
+def validate_backend(specification: dict) -> None:
+    """Keep assignment fixed and use queues with one pipeline per local expert."""
+    if (specification["precision"] != "mxfp8" or specification["dispatch_mode"] != "push"
+            or not specification["fuse_token_permute"] or specification["compute_split"] is not None
+            or specification["shared_compute_split"] is not None or specification.get("hot_replica")):
+        raise ValueError("RSI requires whole-expert indexed MXFP8 Push with fixed expert placement")
+
+
 def load_policy(path: str | Path, specification: dict) -> Policy:
     """Read once, before workspace grouping and EP agreement."""
     doc = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
@@ -74,10 +82,7 @@ def load_policy(path: str | Path, specification: dict) -> Policy:
         raise ValueError("Invalid RSI schedule format or version")
     if json.dumps(doc["target"], sort_keys=True) != json.dumps(target(specification), sort_keys=True):
         raise ValueError("RSI schedule target differs from MegaMoE configuration")
-    if (specification["precision"] != "mxfp8" or specification["dispatch_mode"] != "push"
-            or not specification["fuse_token_permute"] or specification["compute_split"] is not None
-            or specification["shared_compute_split"] is not None):
-        raise ValueError("RSI requires whole-expert indexed MXFP8 Push")
+    validate_backend(specification)
     try:
         policy = Policy(**doc["policy"])
     except TypeError as exc:

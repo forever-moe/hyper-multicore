@@ -129,6 +129,8 @@ def finalize(host: MXFP8Runtime, spec: MegaMoeSpec, ranges: dict, policy: Policy
             host = replace(host, config=_install(cfg, queues))
     if directory is not None:
         plan = snapshot(host, spec, ranges)
+        host = replace(host, schedule_id=plan["plan_sha256"])
+        plan["capture"] = "route_rows"
         plan["policy"] = asdict(policy) if policy else {}
         folder = Path(directory) / f"ep-{spec.rank_id}"
         folder.mkdir(parents=True, exist_ok=True)

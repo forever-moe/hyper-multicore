@@ -22,7 +22,7 @@ from .policy import Policy
 from .profile import Sample, read_json
 from .replay import Simulator
 from .report import write_report
-from .search import compare, evaluate
+from .search import evaluate, feedback
 
 
 def _save(path, data):
@@ -41,22 +41,26 @@ def main() -> None:
     parser.add_argument("--trial", nargs=2, action="append", metavar=("PLAN", "TRACE"),
                         help="Held-out measurements in the same order as --sample")
     parser.add_argument("--schedule", type=Path, help="Previously exported policy for --trial")
+    parser.add_argument("--feedback", type=Path, action="append", default=[],
+                        help="Prior paired feedback from the same model, phase and ranks")
     args = parser.parse_args()
     if not math.isfinite(args.margin_us) or args.margin_us < 0:
         parser.error("margin must be finite and non-negative")
     if bool(args.trial) != bool(args.schedule) or (args.trial and len(args.trial) != len(args.sample)):
         parser.error("provide --schedule and one --trial per sample")
+    if args.trial and (args.feedback or args.proposals or args.margin_us):
+        parser.error("feedback, proposals and margin are search options")
     samples = [Sample.load(*paths, args.invocation) for paths in args.sample]
     if args.trial:
         schedule = read_json(args.schedule)
-        records = [compare(schedule, base, Sample.load(*paths, args.invocation))
-                   for base, paths in zip(samples, args.trial)]
+        trials = [Sample.load(*paths, args.invocation) for paths in args.trial]
+        records = feedback(schedule, samples, trials)
         args.output.mkdir(parents=True)
         _save(args.output / "feedback.json", records)
-        print(json.dumps(records, indent=2))
+        print(json.dumps(records["windows"], indent=2))
         return
     proposals = None if args.proposals is None else [Policy(**p) for p in read_json(args.proposals)]
-    results = evaluate(samples, proposals, margin_us=args.margin_us)
+    results = evaluate(samples, proposals, margin_us=args.margin_us, history=map(read_json, args.feedback))
     chosen = results["selected"]
     replay = Simulator(samples[0]).run(Policy(**chosen))
     args.output.mkdir(parents=True)

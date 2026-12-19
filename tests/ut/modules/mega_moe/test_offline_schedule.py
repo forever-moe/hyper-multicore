@@ -18,6 +18,9 @@ import gzip
 import json
 
 import pytest
+import torch
+
+from hyper_multicore.modules.mega_moe.backends.mxfp8.diagnostics import _schedule_capture
 
 from hyper_multicore import MegaMoeRecomputeOptions
 from hyper_multicore.experimental import PhaseScheduleOptions, VectorScheduleOptions
@@ -58,6 +61,17 @@ def test_final_queue_roundtrip(tmp_path, ep, forward):
     assert serialize_runtime_config(same.config) == original
     with gzip.open(next(tmp_path.rglob("*.json.gz"))) as stream:
         before = json.load(stream)
+    assert same.schedule_id == before["plan_sha256"]
+    buffers = [None] * same.buffer_count
+    for name in ("dispatch", "combine"):
+        slot = same.graph.get_op(name).param_positions[3]
+        buffers[slot] = torch.tensor([spec.hidden_size, 2 * spec.hidden_size])
+    trace = {"traceEvents": [{"ph": "X", "args": {}}, {"ph": "X", "args": {}}]}
+    _schedule_capture(buffers, same, spec)("task")(trace)
+    annotation = trace["traceEvents"][0]["args"]["rsi"]
+    assert annotation["plan_id"] == same.schedule_id
+    assert annotation["dispatch_rows"] == annotation["combine_rows"] == [1, 2]
+    assert not trace["traceEvents"][1]["args"]
     policy = Policy(forward_lead=0, backward_lead=2, gradient_lead=0, weight_order="dw2", cube_window=12)
     result = finalize(host, spec, ranges, policy, None)
     after = snapshot(result, spec, ranges)

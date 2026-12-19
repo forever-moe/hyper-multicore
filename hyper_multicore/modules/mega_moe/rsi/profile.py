@@ -46,12 +46,17 @@ def worker(queue: dict) -> tuple[str, int]:
 def _records(path, phase, invocation):
     """Check for record loss and select one launch before interpreting task IDs."""
     manifest = Path(path).with_name("manifest.json")
+    trace = read_json(path)
+    metadata = [trace.get("megaKernelCycleTrace", {})]
     if manifest.exists():
-        meta = read_json(manifest)["metadata"]
-        if meta["droppedRecordCount"]:
+        metadata.append(read_json(manifest)["metadata"])
+    for meta in metadata:
+        if meta.get("detailedTaskNames"):
+            raise ValueError("RSI expects standard task names")
+        if meta.get("droppedRecordCount"):
             raise ValueError("Incomplete profile: dropped records")
-    records = [e for e in read_json(path)["traceEvents"] if e.get("ph") == "X"
-               and e["args"].get("phase") == phase and
+    records = [e for e in trace["traceEvents"] if e.get("ph") == "X"
+               and e["args"].get("phase", e["args"].get("direction")) == phase and
                (invocation is None or e["args"]["invocation_id"] == invocation)]
     if len({(e["args"]["rank"], e["args"]["invocation_id"]) for e in records}) != 1:
         raise ValueError("Select exactly one rank and invocation for this phase")
@@ -111,6 +116,7 @@ class Sample:
     gaps: dict
     measured_us: float
     labels: dict
+    workload: dict | None = None
 
     @classmethod
     def load(cls, plan_path: str | Path, trace_path: str | Path, invocation: int | None = None) -> "Sample":
@@ -127,4 +133,12 @@ class Sample:
         elapsed = max(e["ts"] + e["dur"] for e in records) - records[0]["ts"]
         labels = {k: records[0]["args"].get(k) for k in
                   ("rank", "invocation_id", "printed_step", "layer", "microbatch_index", "phase")}
-        return cls(plan, tasks, spans, ready, fixed, gaps, elapsed, labels)
+        labels["phase"] = plan["schedule"]["phase"]
+        if labels["printed_step"] is None:
+            labels["printed_step"] = records[0]["args"].get("step")
+        workload = next((e["args"]["rsi"] for e in records if "rsi" in e["args"]), None)
+        if workload is None and plan.get("capture") == "route_rows":
+            raise ValueError("Missing RSI invocation metadata")
+        if workload is not None and workload["plan_id"] != plan["plan_sha256"]:
+            raise ValueError("Trace captured with a different worker plan")
+        return cls(plan, tasks, spans, ready, fixed, gaps, elapsed, labels, workload)

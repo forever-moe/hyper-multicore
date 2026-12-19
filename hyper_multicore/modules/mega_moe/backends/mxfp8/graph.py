@@ -73,6 +73,7 @@ class MXFP8Runtime:
     source_quant_event: int = 0
     row_plan: MxRowPlan = MxRowPlan()
     save_x_columns: bool = False
+    schedule_id: str | None = None
 
 
 def _backward_stages(spec):

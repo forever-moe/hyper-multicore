@@ -3,6 +3,8 @@
 `MegaMoeExperts` 根据路由结果分发 token，执行专家计算并合并输出。它组织 Dispatch、专家计算和 Combine 的依赖，
 让通信与计算在数据就绪后交叠。调用方管理 Router、专家参数及优化器。
 
+固定专家放置的 MXFP8 索引 Push 可选用[离线编排](mega_moe_rsi.md)，通过 `schedule_dump_dir` 采集计划、`schedule_path` 导入已验证的策略。
+
 ## 用途与计算关系
 
 路由专家执行 FC1、门控激活和 FC2，调用结果恢复到原 token 顺序。每个 token 的输出汇合其 Top-K 个专家的贡献。
@@ -64,6 +66,8 @@ output = experts(
 | `ep_group` | `None` | HCCL EP 组。独立单进程可省略。分布式多进程需显式传入 EP 组，包括单成员子组 |
 | `precision` | `"bf16"` | 专家计算精度，支持 `"bf16"`、`"mxfp8"` |
 | `preset` | `"aiv_bound"` | [执行预设](#执行预设)。显式传入 `None` 时使用基础配置 |
+| `schedule_path` | `None` | [离线编排](mega_moe_rsi.md)的 JSON 策略文件，构造时读取一次 |
+| `schedule_dump_dir` | `None` | 导出最终队列计划的目录，配合任务级采样使用 |
 | `activation` | `None` | 默认 SwiGLU。可传入[激活参数](#模型数学与数值语义) |
 | `numerics_options` | `None` | 路由概率加权位置、正反向 Top-K 归并顺序及 partial dW 精度 |
 | `recompute_options` | `None` | 默认保存前向状态。MXFP8 可配置[选择性重算](#选择性重算) |

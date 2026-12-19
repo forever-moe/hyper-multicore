@@ -221,7 +221,8 @@ def test_profiled_execution_reuses_bounds_without_retaining_operands(
 
     expected_ready = 18 if indexed and direction == "forward" and dispatch_mode == "push" else 0
     runtime = SimpleNamespace(runtime=normal, event_capacity=64, wave=None, spec=spec,
-                              host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan()),
+                              host=SimpleNamespace(source_quant_event=expected_ready, row_plan=MxRowPlan(),
+                                                   schedule_id=None),
                               diagnostics=SimpleNamespace(launch=diagnostic_call))
     resources = SimpleNamespace(launch_cache=OrderedDict(), workspace=SimpleNamespace(lease_stream=None))
     runner = execution.MXFP8Execution(resources)

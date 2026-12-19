@@ -38,7 +38,7 @@ from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
-from .rsi.policy import load_policy
+from .rsi.policy import load_policy, validate_backend
 from .resources import _MegaMoeExecutionResources
 from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
 from .hot_replica.planner.api import BasePlanner
@@ -427,8 +427,7 @@ class MegaMoeExperts(MulticoreModule):
             if policy.early_replay_quant_experts is not None:
                 specification["early_replay_quant_experts"] = policy.early_replay_quant_experts
         if schedule_dump_dir is not None:
-            if precision != "mxfp8" or compute_split is not None:
-                raise ValueError("Schedule snapshots require whole-expert MXFP8")
+            validate_backend(specification)
             specification["schedule_dump_dir"] = str(schedule_dump_dir)
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())

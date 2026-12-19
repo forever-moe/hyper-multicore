@@ -21,6 +21,32 @@ from statistics import median
 from .policy import Policy
 from .profile import Sample
 from .replay import Simulator
+from .snapshot import compile_queues
+
+_INVOCATION = ("printed_step", "layer", "microbatch_index", "phase")
+
+
+def _scope(plan):
+    return {k: plan.get(k) for k in ("target", "cores", "source_bound", "receive_capacity")}
+
+
+def _paired(rows):
+    """Aggregate only within an invocation. All windows must cover the same ranks."""
+    groups = defaultdict(dict)
+    for row in rows:
+        key = tuple(row[k] for k in _INVOCATION)
+        if row["rank"] in groups[key]:
+            raise ValueError("Duplicate rank within a sample window")
+        groups[key][row["rank"]] = row
+    ranks = next(iter(groups.values())).keys()
+    if any(group.keys() != ranks for group in groups.values()):
+        raise ValueError("Rank coverage differs across sample windows")
+    return [list(group.values()) for group in groups.values()]
+
+
+def _gain(group, saving):
+    baseline = max(r["baseline_us"] for r in group)
+    return baseline - max(r["baseline_us"] - r[saving] for r in group)
 
 
 def proposals(plan: dict) -> Iterable[Policy]:
@@ -49,36 +75,77 @@ def describe(policy: Policy) -> dict:
 
 def _candidate(models, reference, policy):
     """Estimate a paired delta, retaining the slowest sampled rank per invocation."""
-    groups = defaultdict(list)
     timing = []
     for model, original in zip(models, reference):
         result = model.run(policy) if policy != Policy() else original
         sample = model.sample
         label = sample.labels
-        key = tuple(label[k] for k in ("printed_step", "layer", "microbatch_index", "phase"))
         gain = original.end_us - result.end_us
-        groups[key].append((sample.measured_us, sample.measured_us - gain))
-        timing.append({**label, "measured_us": sample.measured_us, "replay_us": original.end_us,
-                           "predicted_us": result.end_us, "saved_us": gain, "cube_end_us": result.cube_us,
-                           "combine_end_us": result.combine_us, "tail_us": result.end_us - result.cube_us,
-                           "moved": sum(result.owners[i] != original.owners[i] for i in result.owners),
-                           "retimed": sum(abs(t - original.spans[i][0]) > 1 for i, (t, _) in result.spans.items())})
-    # Keep the measured slowest-rank offset. Anchors on different devices do not share a clock.
-    savings = [max(a for a, _ in rows) - max(b for _, b in rows) for rows in groups.values()]
-    return {"policy": describe(policy), "median_saved_us": median(savings), "worst_saved_us": min(savings),
-                "median_rank_saved_us": median(t["saved_us"] for t in timing), "samples": timing}
+        timing.append({
+            **label, "baseline_us": sample.measured_us, "replay_us": original.end_us,
+            "predicted_us": result.end_us, "saved_us": gain, "cube_end_us": result.cube_us,
+            "combine_end_us": result.combine_us, "tail_us": result.end_us - result.cube_us,
+            "moved": sum(result.owners[i] != original.owners[i] for i in result.owners),
+            "retimed": sum(abs(t - original.spans[i][0]) > 1 for i, (t, _) in result.spans.items()),
+        })
+    # Devices do not share a clock. Keep each rank's measured offset from its local simulation.
+    savings = [_gain(group, "saved_us") for group in _paired(timing)]
+    return {
+        "policy": describe(policy), "median_saved_us": median(savings), "worst_saved_us": min(savings),
+        "median_rank_saved_us": median(t["saved_us"] for t in timing), "samples": timing,
+    }
 
 
-def evaluate(samples: list[Sample], candidates: Iterable[Policy] | None = None, *, margin_us: float = 0) -> dict:
+def feedback(schedule: dict, samples: list[Sample], trials: list[Sample]) -> dict:
+    """Keep trial observations external to the rank-local model and calibrate its decision margin."""
+    if not samples or len(samples) != len(trials):
+        raise ValueError("Provide a trial for every sample")
+    records = [compare(schedule, a, b) for a, b in zip(samples, trials)]
+    scope = _scope(samples[0].plan)
+    phase = records[0]["phase"]
+    if any(_scope(s.plan) != scope or s.labels["phase"] != phase for s in samples):
+        raise ValueError("Incompatible trial windows")
+    windows = []
+    for group in _paired(records):
+        predicted = _gain(group, "predicted_gain_us")
+        observed = _gain(group, "measured_gain_us")
+        windows.append({
+            **{k: group[0][k] for k in _INVOCATION}, "predicted_gain_us": predicted,
+            "measured_gain_us": observed, "error_us": predicted - observed,
+        })
+    return {
+        "version": 1, "scope": scope, "phase": phase, "policy": schedule["policy"], "windows": windows,
+        "ranks": sorted({r["rank"] for r in records}), "samples": records,
+    }
+
+
+def _uncertainty(samples, history):
+    errors = []
+    for trial in history:
+        if (trial["version"] != 1 or trial["scope"] != _scope(samples[0].plan)
+                or trial["phase"] != samples[0].labels["phase"]
+                or trial["ranks"] != sorted({s.labels["rank"] for s in samples})):
+            raise ValueError("Feedback scope, phase or rank coverage differs from samples")
+        errors.extend(abs(w["error_us"]) for w in trial["windows"])
+    return median(errors) if errors else 0
+
+
+def evaluate(samples: list[Sample], candidates: Iterable[Policy] | None = None, *,
+             margin_us: float = 0, history: Iterable[dict] = ()) -> dict:
     """Rank policies, preserving the default when the advantage is below replay uncertainty."""
+    if not samples:
+        raise ValueError("Missing baseline samples")
     first = samples[0].plan
     for sample in samples:
-        if sample.plan["target"] != first["target"] or sample.labels["phase"] != samples[0].labels["phase"]:
+        if Policy(**sample.plan.get("policy", {})) != Policy():
+            raise ValueError("Use unmodified baseline queues as search input")
+        if _scope(sample.plan) != _scope(first) or sample.labels["phase"] != samples[0].labels["phase"]:
             raise ValueError("Evaluate one model and one phase per search")
     models = [Simulator(s) for s in samples]
     reference = [model.run(Policy()) for model in models]
     residuals = [abs(base.end_us - s.measured_us) for base, s in zip(reference, samples)]
-    margin = max(margin_us, median(residuals))
+    holdout = _uncertainty(samples, history)
+    margin = max(margin_us, median(residuals), holdout)
     if candidates is None:
         candidates = proposals(first)
     ranked, rejected = [], []
@@ -91,9 +158,12 @@ def evaluate(samples: list[Sample], candidates: Iterable[Policy] | None = None, 
             rejected.append({"policy": describe(policy), "reason": str(error)})
     ranked.sort(key=lambda row: (-row["median_saved_us"], -row["worst_saved_us"], len(row["policy"])))
     best = next((r for r in ranked if r["median_saved_us"] > margin and r["worst_saved_us"] >= -margin), None)
-    return {"version": 1, "target": first["target"], "phase": samples[0].labels["phase"],
-                "rank_count": len({s.labels["rank"] for s in samples}), "margin_us": margin,
-                "selected": best["policy"] if best else {}, "ranked": ranked, "rejected": rejected}
+    return {
+        "version": 1, "target": first["target"], "phase": samples[0].labels["phase"],
+        "rank_count": len({s.labels["rank"] for s in samples}), "margin_us": margin,
+        "replay_error_us": median(residuals), "holdout_error_us": holdout,
+        "selected": best["policy"] if best else {}, "ranked": ranked, "rejected": rejected,
+    }
 
 
 def compare(prediction: dict, reference: Sample, trial: Sample) -> dict:
@@ -101,20 +171,34 @@ def compare(prediction: dict, reference: Sample, trial: Sample) -> dict:
     fields = ("phase", "rank", "layer", "microbatch_index", "printed_step")
     if any(reference.labels[k] != trial.labels[k] for k in fields):
         raise ValueError("Unpaired samples")
+    if Policy(**reference.plan.get("policy", {})) != Policy():
+        raise ValueError("Expected unmodified baseline queues")
+    if prediction["version"] != 1:
+        raise ValueError("Unsupported schedule version")
+    for field in ("shared_rows", "dispatch_rows", "combine_rows"):
+        if (reference.workload or {}).get(field) != (trial.workload or {}).get(field):
+            raise ValueError(f"Unpaired workload: {field}")
+    if any(reference.plan.get(k) != trial.plan.get(k) for k in ("cores", "source_bound", "receive_capacity")):
+        raise ValueError("Incompatible rank geometry")
     accepted = prediction["target"]
     actual = trial.plan["target"]
-    expected = {**accepted, "early_replay_quant_experts": prediction["policy"].get(
-        "early_replay_quant_experts", accepted["early_replay_quant_experts"])}
+    policy = Policy(**prediction["policy"])
+    expected = {**accepted}
+    if policy.early_replay_quant_experts is not None:
+        expected["early_replay_quant_experts"] = policy.early_replay_quant_experts
     if accepted != reference.plan["target"] or actual != expected or trial.tasks != reference.tasks:
         raise ValueError("Different numerical path, EP shape or task graph")
-    policy = Policy(**prediction["policy"])
     if Policy(**trial.plan["policy"]) != policy:
         raise ValueError("Trial did not bind the predicted policy")
+    if compile_queues(reference.plan, policy) != trial.plan["queues"]:
+        raise ValueError("Trial worker queues differ from offline prediction")
     sim = Simulator(reference)
     base = sim.run(Policy())
     predicted = sim.run(policy)
     gain = base.end_us - predicted.end_us
     observed = reference.measured_us - trial.measured_us
-    return {**reference.labels, "baseline_us": reference.measured_us, "measured_us": trial.measured_us,
-                "predicted_gain_us": gain, "measured_gain_us": observed, "error_us": gain - observed,
-                "same_direction": gain * observed > 0}
+    return {
+        **reference.labels, "baseline_us": reference.measured_us, "measured_us": trial.measured_us,
+        "predicted_gain_us": gain, "measured_gain_us": observed, "error_us": gain - observed,
+        "same_direction": gain * observed > 0, "workload_verified": reference.workload is not None,
+    }

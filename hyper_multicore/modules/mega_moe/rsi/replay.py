@@ -77,8 +77,26 @@ class Replay:
         return chain[::-1]
 
 
+def _dispatch_estimates(sample):
+    """A busy consumer only bounds arrival from above.
+
+    When two tasks run back-to-back, the scheduler already saw the event at
+    its preceding poll. Allow one local issue interval before the previous
+    completion. Preserve observed starts across waits and on first use.
+    """
+    estimates = {}
+    for queue in sample.plan["queues"]:
+        issue = sample.gaps.get(worker(queue), 0)
+        sequence = sorted(queue["tasks"], key=lambda i: sample.spans[i][0])
+        for last, tid in zip(sequence, sequence[1:]):
+            end = sum(sample.spans[last])
+            if sample.spans[tid][0] - end <= 2 * issue:
+                estimates[tid] = max(0, end - issue)
+    return estimates
+
+
 def _boundaries(sample, consumers):
-    """Pin unobserved remote Dispatch arrivals to the first observed consumer.
+    """Infer remote Dispatch readiness from the first consumers on each lane.
 
     A single rank cannot replay its peers. Combine completion tracks the last
     local send plus the measured residual, rather than replaying a fixed tail.
@@ -86,11 +104,16 @@ def _boundaries(sample, consumers):
     thresholds = sample.plan["event_triggers"]
     producers = Counter(t["trigger_event"] for t in sample.tasks.values())
     dispatch = {t["trigger_event"] for t in sample.tasks.values() if t["stage"] in DISPATCH}
+    estimates = _dispatch_estimates(sample)
     fixed, delays = {}, {}
     for event, tids in consumers.items():
-        arrival = min(sample.spans[i][0] for i in tids)
-        if event in dispatch or not producers[event]:
-            fixed[event] = arrival
+        if event in dispatch:
+            fixed[event] = min(estimates.get(i, sample.spans[i][0]) for i in tids)
+        elif not producers[event] and all(sample.tasks[i]["stage"] == "shared_up" for i in tids):
+            # QuantXRow is recorded in the kernel prologue, outside the worker queues.
+            fixed[event] = min(sample.spans[i][0] for i in tids)
+        elif not producers[event]:
+            raise ValueError(f"Missing producer for event {event}")
         elif producers[event] != thresholds[event]:
             raise ValueError(f"Unsupported event {event} producer count")
     combine = [i for i, t in sample.tasks.items() if t["stage"] == "combine"]
