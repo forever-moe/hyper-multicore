@@ -18,19 +18,21 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import ceil
 
-from .profile import DISPATCH, INVALID, dependencies, worker
+from .policy import Policy
+from .profile import DISPATCH, INVALID, Sample, dependencies, worker
 from .snapshot import compile_queues
 
 
 class Window:
     """Completed holes do not move the lookahead boundary until the head finishes."""
 
-    def __init__(self, tasks, depth):
+    def __init__(self, tasks: list[int], depth: int) -> None:
+        """Initialize a fresh bitmap in logical queue coordinates."""
         self.tasks = list(tasks)
         self.depth = max(1, depth)
         self.head = 0
 
-    def select(self, pending):
+    def select(self, pending: dict[int, int]) -> int | None:
         """Select one ready slot, preserving the original slot coordinates."""
         for i in range(self.head, min(len(self.tasks), self.head + self.depth)):
             tid = self.tasks[i]
@@ -42,7 +44,7 @@ class Window:
         return None
 
 
-def windows(queue):
+def windows(queue: dict) -> tuple[Window, Window, Window]:
     """Match RunWorkerQueue's independent primary, candidate and FIFO priorities."""
     second = queue.get("candidate_tasks", [])
     fifo = queue.get("fifo_candidate_tasks", [])
@@ -58,13 +60,14 @@ class Replay:
     """One simulated timeline with the actually decisive predecessor for each task."""
 
     spans: dict
+    owners: dict
     parent: dict
     waits: list
     end_us: float
     cube_us: float
     combine_us: float
 
-    def critical_path(self):
+    def critical_path(self) -> list[int]:
         """Return a critical worker/event chain up to the last scheduled task."""
         tid = max(self.spans, key=lambda i: sum(self.spans[i]))
         chain = []
@@ -102,9 +105,9 @@ def _boundaries(sample, consumers):
 class Simulator:
     """Simulate one non-preemptive worker per queue. Reuse calibration across proposals."""
 
-    def __init__(self, sample):
+    def __init__(self, sample: Sample) -> None:
+        """Bind measured costs to the event graph."""
         self.sample = sample
-        self.owners = {i: worker(q) for q in sample.plan["queues"] for i in q["tasks"]}
         self.consumers = defaultdict(list)
         self.deps = {}
         for tid, task in sample.tasks.items():
@@ -116,18 +119,21 @@ class Simulator:
                         if task["trigger_event"] in self.consumers and task["trigger_event"] not in self.fixed}
         self.suffix = max(0, sample.measured_us - max(sum(s) for s in sample.spans.values()))
 
-    def run(self, policy, *, poll_us=10, cost_scale=None):
+    def run(self, policy: Policy, *, poll_us: float = 10, cost_scale: dict | None = None) -> Replay:
         """Dispatch on completion and wake idle workers when their events become visible."""
         queues = compile_queues(self.sample.plan, policy)
-        lanes = {worker(q): windows(q) for q in queues if q["tasks"]}
-        state = _State(self, lanes, poll_us, cost_scale or {})
+        state = _State(self, queues, poll_us, cost_scale or {})
         return state.execute()
 
 
 class _State:
-    def __init__(self, model, lanes, poll, scales):
+    """Mutable event calendar scoped to a single candidate."""
+
+    def __init__(self, model: Simulator, queues: list, poll: float, scales: dict) -> None:
+        """Initialize credits and physical owners from the candidate queues."""
         self.model = model
-        self.lanes = lanes
+        self.lanes = {worker(q): windows(q) for q in queues if q["tasks"]}
+        self.owners = {i: worker(q) for q in queues for i in q["tasks"]}
         self.poll = poll
         self.scales = scales
         self.remaining = list(model.sample.plan["event_triggers"])
@@ -141,18 +147,20 @@ class _State:
         self.waits = []
 
     def _release(self, now, event, producer):
+        """Only the last satisfied dependency wakes the consumer."""
         for tid in self.model.consumers[event]:
             self.pending[tid] -= 1
             if self.pending[tid]:
                 continue
             self.released[tid] = (now, producer)
-            lane = self.model.owners[tid]
+            lane = self.owners[tid]
             if lane in self.blocked:
                 since = self.blocked.pop(lane)
                 wake = since + ceil((now - since) / self.poll) * self.poll if self.poll else now
                 heappush(self.calendar, (wake, 2, lane, since))
 
     def _start(self, now, lane, since):
+        """Consume one ready slot or sleep until a dependency changes."""
         for window in self.lanes[lane]:
             tid = window.select(self.pending)
             if tid is not None:
@@ -177,11 +185,11 @@ class _State:
             self.remaining[event] -= 1
             if self.remaining[event] == 0:
                 heappush(self.calendar, (now + self.model.delays.get(event, 0), 1, event, tid))
-        lane = self.model.owners[tid]
+        lane = self.owners[tid]
         when = now + self.model.sample.gaps.get(lane, 0)
         heappush(self.calendar, (when, 2, lane, when))
 
-    def execute(self):
+    def execute(self) -> Replay:
         """Complete before publishing events, and publish before polling at equal timestamps."""
         for lane in self.lanes:
             when = self.model.sample.ready[lane]
@@ -199,6 +207,7 @@ class _State:
         if len(self.spans) != len(self.pending):
             raise ValueError(f"RSI stalled with {len(self.pending) - len(self.spans)} tasks remaining")
         ends = {i: sum(s) for i, s in self.spans.items()}
-        cube = max(t for i, t in ends.items() if self.model.owners[i][0] == "aic")
+        cube = max(t for i, t in ends.items() if self.owners[i][0] == "aic")
         combine = max((t for i, t in ends.items() if self.model.sample.tasks[i]["stage"] == "combine"), default=0)
-        return Replay(self.spans, self.parent, self.waits, max(ends.values()) + self.model.suffix, cube, combine)
+        end = max(ends.values()) + self.model.suffix
+        return Replay(self.spans, self.owners, self.parent, self.waits, end, cube, combine)

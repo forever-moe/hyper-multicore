@@ -13,6 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """Capture the final host graph and install validated schedule recipes on cache misses."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from dataclasses import asdict, replace
 import gzip
 import json
@@ -20,7 +23,11 @@ from pathlib import Path
 
 from hyper_multicore.scheduler.worker_queues import install_worker_queues
 from ..schedule import describe_worker_queues, explain_schedule
-from .policy import reorder, target
+from .policy import Policy, reorder, target
+
+if TYPE_CHECKING:
+    from ..backends.mxfp8.graph import MXFP8Runtime
+    from ..spec import MegaMoeSpec
 
 
 _ROUTED = {"up", "down", "swiglu_quant", "da", "dx", "dw1", "dw2", "quant_dy", "restore_activation",
@@ -38,7 +45,7 @@ def _roles(ranges, experts, end):
     return roles
 
 
-def snapshot(host, spec, ranges):
+def snapshot(host: MXFP8Runtime, spec: MegaMoeSpec, ranges: dict) -> dict:
     """Use graph ranges after replay fusion, not the pre-fusion stage offsets."""
     cfg = host.config
     plan = explain_schedule(cfg)
@@ -67,7 +74,7 @@ def _place_replay(queues, roles, count):
         columns = [t for t in math["tasks"] + candidates if roles[t][0] == "restore_input_quant"]
         if not columns or len(columns) + len(borrowed) > 256:
             raise ValueError("Unsupported replay window")
-        slots = {t for t in columns}
+        slots = set(columns)
         main = [t for t in math["tasks"] if t not in slots]
         late = [t for t in columns if roles[t][1] >= count]
         for expert in range(count):
@@ -84,7 +91,7 @@ def _place_replay(queues, roles, count):
         comm["tasks"] = comm["tasks"][:first] + borrowed + late + comm.get("fifo_candidate_tasks", [])
 
 
-def compile_queues(plan, policy):
+def compile_queues(plan: dict, policy: Policy) -> list[dict]:
     """Use the same transformations for prediction and installation."""
     model = plan["target"]
     policy.validate(model["num_experts"] // model["ep_size"])
@@ -109,7 +116,8 @@ def _install(cfg, queues):
     )
 
 
-def finalize(host, spec, ranges, policy, directory):
+def finalize(host: MXFP8Runtime, spec: MegaMoeSpec, ranges: dict, policy: Policy | None,
+             directory: str | Path | None) -> MXFP8Runtime:
     """Rebuild only worker indices. No task payload or synchronization data comes from disk."""
     if policy is not None:
         cfg = host.config

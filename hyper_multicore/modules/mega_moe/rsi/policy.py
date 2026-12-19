@@ -18,6 +18,10 @@ import json
 from pathlib import Path
 
 
+def _integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 @dataclass(frozen=True)
 class Policy:
     """Offsets count local experts, not tasks or clock cycles."""
@@ -29,21 +33,21 @@ class Policy:
     cube_window: int | None = None
     early_replay_quant_experts: int | None = None
 
-    def validate(self, experts):
+    def validate(self, experts: int) -> None:
         """Reject unknown modes, Boolean integers and offsets outside the local pipeline."""
         for lead in (self.forward_lead, self.backward_lead, self.gradient_lead):
-            if lead is not None and (type(lead) is not int or not 0 <= lead < experts):
+            if lead is not None and (not _integer(lead) or not 0 <= lead < experts):
                 raise ValueError("RSI lead must be an integer smaller than the local expert count")
         count = self.early_replay_quant_experts
-        if count is not None and (type(count) is not int or not 1 <= count <= experts):
+        if count is not None and (not _integer(count) or not 1 <= count <= experts):
             raise ValueError("RSI early replay count must be in [1, local experts]")
         if self.weight_order not in ("default", "dw1", "dw2"):
             raise ValueError("RSI weight_order must be default, dw1 or dw2")
-        if self.cube_window is not None and (type(self.cube_window) is not int or not 1 <= self.cube_window <= 256):
+        if self.cube_window is not None and (not _integer(self.cube_window) or not 1 <= self.cube_window <= 256):
             raise ValueError("RSI cube_window must be in [1, 256]")
 
 
-def target(specification):
+def target(specification: dict) -> dict:
     """Bind to model geometry, numerical path and EP, independent of live token counts."""
     keys = ("hidden_size", "intermediate_size", "shared_intermediate_size", "num_experts", "top_k",
             "ep_size", "precision", "dispatch_mode", "forward_dispatch_dtype", "backward_dispatch_dtype",
@@ -62,11 +66,11 @@ def _unique(pairs):
     return obj
 
 
-def load_policy(path, specification):
+def load_policy(path: str | Path, specification: dict) -> Policy:
     """Read once, before workspace grouping and EP agreement."""
     doc = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
     if (not isinstance(doc, dict) or set(doc) != {"version", "target", "policy"}
-            or type(doc["version"]) is not int or doc["version"] != 1):
+            or not _integer(doc["version"]) or doc["version"] != 1):
         raise ValueError("Invalid RSI schedule format or version")
     if json.dumps(doc["target"], sort_keys=True) != json.dumps(target(specification), sort_keys=True):
         raise ValueError("RSI schedule target differs from MegaMoE configuration")
@@ -99,15 +103,15 @@ def _pipeline(tasks, roles, lead, front, tail):
         raise ValueError("RSI requires a contiguous math pipeline")
     start, end = positions[0], positions[-1] + 1
 
-    def priority(tid):
+    def _priority(tid):
         stage, expert = roles[tid]
         delayed = stage in tail
         return expert + (lead if delayed else 0), delayed
 
-    tasks[start:end] = sorted(tasks[start:end], key=priority)
+    tasks[start:end] = sorted(tasks[start:end], key=_priority)
 
 
-def reorder(queue, roles, policy, phase):
+def reorder(queue: dict, roles: dict, policy: Policy, phase: str) -> dict:
     """Transform a single worker, preserving queue regions, peer order and ownership."""
     tasks = queue["tasks"]
     candidates = queue.get("candidate_tasks", [])

@@ -79,7 +79,7 @@ def test_load_policy(tmp_path):
     """Geometry, version, unsupported modes and unknown overrides fail before first launch."""
     spec = _spec()
     file = tmp_path / "schedule.json"
-    doc = dict(version=1, target=target(vars(spec)), policy={"backward_lead": 2})
+    doc = {"version": 1, "target": target(vars(spec)), "policy": {"backward_lead": 2}}
     file.write_text(json.dumps(doc))
     assert load_policy(file, vars(spec)) == Policy(backward_lead=2)
     with pytest.raises(ValueError, match="target"):
@@ -96,14 +96,14 @@ def test_replay_prediction_matches_host(count):
     """The simulator's projection must equal the normal input-replay builder on every lane."""
     spec = _spec()
 
-    def plan(selected):
+    def _plan(selected):
         host = fuse_input_replay(build_mxfp8_runtime(selected, forward=False), selected)
         host = finalize_backward_vector_schedule(host, selected)
         return snapshot(host, selected, task_ranges(host.graph))
 
-    original = plan(spec)
+    original = _plan(spec)
     predicted = compile_queues(original, Policy(early_replay_quant_experts=count))
-    actual = plan(replace(spec, early_replay_quant_experts=count))
+    actual = _plan(replace(spec, early_replay_quant_experts=count))
     assert predicted == actual["queues"]
     assert actual["tasks"] == original["tasks"]
     assert actual["event_triggers"] == original["event_triggers"]

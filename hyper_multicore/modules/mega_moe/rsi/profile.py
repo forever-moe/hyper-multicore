@@ -26,24 +26,25 @@ INVALID = 0xFFFFFFFF
 DISPATCH = ("dispatch", "restore_input_dispatch")
 
 
-def read_json(path):
+def read_json(path: str | Path) -> dict:
     """Read raw or gzipped trace and plan files."""
     with (gzip.open if str(path).endswith(".gz") else open)(path, "rt", encoding="utf-8") as stream:
         return json.load(stream)
 
 
-def dependencies(task):
+def dependencies(task: dict) -> tuple[int, ...]:
     """Normalize event pairs and the no-dependency sentinel."""
     events = task.get("dependent_events", [task.get("dependent_event")])
     return tuple(e for e in events if e not in (0, INVALID))
 
 
-def worker(queue):
+def worker(queue: dict) -> tuple[str, int]:
     """Identify a physical worker using the device profiler convention."""
     return queue["kind"], queue["worker"]
 
 
 def _records(path, phase, invocation):
+    """Check for record loss and select one launch before interpreting task IDs."""
     manifest = Path(path).with_name("manifest.json")
     if manifest.exists():
         meta = read_json(manifest)["metadata"]
@@ -63,6 +64,7 @@ def _lane(record):
 
 
 def _measure(records, owners):
+    """Exclude queue waits and event bookkeeping from measured service time."""
     spans, fixed = {}, []
     ready = {}
     previous, gaps = {}, defaultdict(list)
@@ -111,7 +113,7 @@ class Sample:
     labels: dict
 
     @classmethod
-    def load(cls, plan_path, trace_path, invocation=None):
+    def load(cls, plan_path: str | Path, trace_path: str | Path, invocation: int | None = None) -> "Sample":
         """Reject unmatched task ownership, dropped records and ambiguous windows."""
         plan = read_json(plan_path)
         if plan.get("version") != 1 or plan.get("layout") != "explicit":
