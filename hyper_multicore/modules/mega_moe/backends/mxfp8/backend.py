@@ -26,6 +26,7 @@ import torch
 
 from hyper_multicore.scheduler.runtime import serialize_runtime_config
 from hyper_multicore.scheduler.worker_queues import SPLIT_QUEUE_LAYOUT
+from ...rsi.snapshot import finalize as finalize_schedule
 from ...resources import _MegaMoeExecutionResources
 from ...schedule import TWO_EXPERT_PIPELINE
 from ...transport import require_queue_backend
@@ -42,7 +43,7 @@ from .fused_route import allocate_route, reject_input
 from .shared_expert import SharedMatmulTilings
 # The backend entry point exposes the shared-expert tiler to the model-facing executor.
 from .shared_expert import prepare_shared_tilings  # pylint: disable=unused-import
-from .vector_schedule import finalize_backward_vector_schedule
+from .vector_schedule import finalize_backward_vector_schedule, task_ranges
 from .weights import MXFP8ExpertWeightBinding, MXFP8ForwardWeights
 
 
@@ -138,6 +139,8 @@ class Resources(_MegaMoeExecutionResources):
         self.reuse_shared_buffers = (shared and self.spec.recompute.shared == "full"
                                      and self.spec.dispatch_mode == "push"
                                      and self.spec.route_mode == "bounded_device")
+        self._offline_policy = specification.get("offline_policy")
+        self._schedule_dump_dir = specification.get("schedule_dump_dir")
         self._plans = OrderedDict()
         self._shared_templates = OrderedDict()
         # Only immutable launch bounds are cached; route contents and pointers
@@ -221,6 +224,8 @@ class Resources(_MegaMoeExecutionResources):
             if fuse_expert_replay:
                 host = fuse_input_replay(host, spec)
             host = finalize_backward_vector_schedule(host, spec)
+        if self._offline_policy is not None or self._schedule_dump_dir is not None:
+            host = finalize_schedule(host, spec, task_ranges(host.graph), self._offline_policy, self._schedule_dump_dir)
         runtime = _device_runtime(host, device, spec)
         if template_key is not None:
             self._shared_templates[template_key] = runtime

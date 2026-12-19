@@ -38,6 +38,7 @@ from .backends import get_backend
 from .backends.bf16.graph import forward_fx as _forward_fx
 from .backends.bf16.graph import register_executor as _register_fx_executor
 from .invocation import prepare_expert_invocation
+from .rsi.policy import load_policy
 from .resources import _MegaMoeExecutionResources
 from .route import _validate_supplied_counts, _validate_topk_inputs, _validate_topk_shapes
 from .hot_replica.planner.api import BasePlanner
@@ -364,10 +365,14 @@ class MegaMoeExperts(MulticoreModule):
         recompute_options: MegaMoeRecomputeOptions | None = None,
         shared_intermediate_size: int | None = None,
         preset: str | None = DEFAULT_PRESET,
+        schedule_path: str | None = None,
+        schedule_dump_dir: str | None = None,
     ) -> None:
         """Initialize a parameterless lazy execution owner.
 
         Args:
+            schedule_path: Optional versioned offline MXFP8 queue policy, read at construction.
+            schedule_dump_dir: Optional per-process directory for final host plan snapshots.
             preset: "aiv_bound" selects defaults for whole-expert indexed MXFP8.
                 Explicit options take precedence. None keeps base settings on all paths.
             hidden_size: Input and output hidden dimension.
@@ -416,6 +421,12 @@ class MegaMoeExperts(MulticoreModule):
         )
         specification["auto_tokens"] = True
         specification = self._resolve_specification(specification)
+        if schedule_path is not None:
+            specification["offline_policy"] = load_policy(schedule_path, specification)
+        if schedule_dump_dir is not None:
+            if precision != "mxfp8" or compute_split is not None:
+                raise ValueError("Schedule snapshots require whole-expert MXFP8")
+            specification["schedule_dump_dir"] = str(schedule_dump_dir)
         compatibility_key = tuple(
             id(value) if name == "ep_group" else value for name, value in specification.items())
         super().__init__(

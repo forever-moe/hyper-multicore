@@ -280,7 +280,7 @@ class _MegaMoeExecutionResources:
                   "precision", "transport_engine", "udma_dual_qp", "pair_peer_puts",
                   "ready_depth", "prioritize_routed", "schedule_policy", "lowering", "compute_split",
                   "shared_compute_split", "input_replay_dtype", "early_replay_quant_experts",
-                  "forward_schedule", "backward_schedule", "batch_experts", "nominal_schedule",
+                  "forward_schedule", "backward_schedule", "offline_policy", "batch_experts", "nominal_schedule",
                   "hot_replica", "planner_key", "replica_bank", "recompute")
         # BF16 is the sole supported dtype; the literal tags also identify the protocol.
         manifest = ("dynamic_tokens_v4", "bfloat16", self.spec.expert_weight_layout, self.spec.architecture,

@@ -454,7 +454,7 @@ def configure_expert_queues(cfg, graph, spec, *, forward, cube_path=(), deferred
     return result
 
 
-def _describe_worker_queues(cfg, token_wave):
+def describe_worker_queues(cfg, token_wave):
     """List the explicit tasks assigned to each worker and its candidate queues."""
     cubes = cfg.num_workers // 2
     queues = []
@@ -483,7 +483,7 @@ def explain_schedule(cfg):
     schedule = getattr(cfg, 'schedule_info', {})
     token_wave = schedule.get('policy') == TOKEN_WAVE
     dispatch, dispatch_count = schedule.get('push_dispatch_tasks', (0, 0))
-    queues = _describe_worker_queues(cfg, token_wave)
+    queues = describe_worker_queues(cfg, token_wave)
     tasks = {}
     for tid in (tid for queue in queues for tid in queue['tasks']):
         task = cfg.all_tasks[tid]
