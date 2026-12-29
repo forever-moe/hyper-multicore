@@ -1,6 +1,8 @@
 // Copyright 2026 Huawei Technologies Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 // Framework bindings for component-owned MoE utility providers.
+// These void launches have no per-call status. The PTA worker's last ACL error
+// can belong to a previous task, including a device stop before replay.
 #include <c10/core/DeviceGuard.h>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -122,7 +124,7 @@ Outputs ZeroEmptyNpu(at::Tensor& first, at::Tensor& second, const at::Tensor& gr
     (void)tensors;  // Keep ordinary tensor owners alive through submission.
     auto launch = SelectUtility(device, HMC_UTILITY_ARCH22(HmcLaunchZeroCold), HMC_UTILITY_ARCH35(HmcLaunchZeroCold));
     launch(cores, stream, first_ptr, second_ptr, group_ptr, guest_ptr, first_bytes, second_bytes, experts);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return 0;
   };
   at_npu::native::OpCommand::RunOpApi("HmcZeroEmptyExpertGrad", run);
   return {first, second};
@@ -211,7 +213,7 @@ RouteBuffers BuildRouteMetadata(const at::Tensor& input, const RouteLayout& layo
   const auto stream = c10_npu::getCurrentNPUStream().stream(false);
   auto run = [=]() -> int {
     launch(offsets, sizes, stream);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return 0;
   };
   at_npu::native::OpCommand::RunOpApi(name, run);
   return {offsets, sizes};
@@ -607,7 +609,7 @@ Outputs PermuteFromMappingNpu(const at::Tensor& tokens, const at::Tensor& mappin
            static_cast<uint8_t*>(output_probabilities.data_ptr()), tokens.size(0),
            tokens.size(1) * tokens.element_size(),
            probabilities.size(1));
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return 0;
   };
   at_npu::native::OpCommand::RunOpApi("HmcPermuteFromMapping", run);
   return {output, output_probabilities};
@@ -673,7 +675,7 @@ at::Tensor TopEightNpu(const at::Tensor& rows, const at::Tensor& mapping, bool e
     launch(std::min(cores, tokens), stream, static_cast<uint8_t*>(output.data_ptr()),
            static_cast<uint8_t*>(rows.data_ptr()), static_cast<uint8_t*>(mapping.data_ptr()),
            tokens, rows.scalar_type() == at::kChar ? rows.size(1) / 2 : rows.size(1), expand, Ordered);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return 0;
   };
   at_npu::native::OpCommand::RunOpApi("HmcTopEightRows", run);
   return output;
@@ -724,7 +726,7 @@ std::pair<at::Tensor, at::Tensor> RouteMetadata(
             p, e, rank, stride, group, programs, bytes, row_stride, hidden_size,
             source_cap, cap, top_k, receive_percent,
             static_cast<uint8_t*>(logical_map.data_ptr()), bands, slots);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return 0;
   };
   at_npu::native::OpCommand::RunOpApi("HmcParallelRouteOffsets", run);
   return {offsets, sizes};
@@ -794,7 +796,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> CapacityReplicaRoute(
             static_cast<uint8_t*>(wire.data_ptr()), static_cast<uint8_t*>(copies.data_ptr()),
             static_cast<uint8_t*>(mapping.data_ptr()), peers, experts / peers, rank, cap, source_cap, top_k,
             receive_percent, words * 4, slots, Moon ? 2 : bands);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return 0;
   };
   at_npu::native::OpCommand::RunOpApi("HmcCapacityReplicaPlan", run);
   auto [offsets, sizes] = RouteMetadata(wire, mapping, rank, ub, hidden_size, source_cap, cap, top_k,
@@ -893,7 +895,7 @@ void StageMxCommand(at::Tensor& packet, const at::Tensor& copies, int64_t weight
     (void)inputs;
     HmcStageMxReplica_arch3510(cores, stream, data[0], data[1], data[2], data[3], data[4], data[5], data[6],
                                weight, epoch, home, slots, rank, words, bytes1, bytes2);
-    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+    return 0;
   };
   at_npu::native::OpCommand::RunOpApi("HmcStageMxReplica", run);
 }

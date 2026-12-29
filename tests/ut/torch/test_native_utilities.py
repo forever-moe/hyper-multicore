@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Exercise native launch-status propagation without a CANN or NPU backend."""
+"""Exercise native launch callbacks without a CANN or NPU backend."""
 
 import re
 from itertools import product
@@ -115,22 +115,25 @@ def _compile_native_utilities(root: Path) -> Path:
 
 @unittest.skipUnless(sys.platform == "linux", "CANN utility bindings use Linux framework libraries")
 class TestNativeUtilities(unittest.TestCase):
-    """Run production C++ with real CPU tensors and an injected launch status."""
+    """Run production C++ with real CPU tensors and simulated provider and thread errors."""
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="allcards", essential_mark="essential")
-    def test_route_offsets_propagates_launch_status(self) -> None:
-        """Feature: Native routing launch error propagation.
-        Description: Execute RouteOffsets for supported NPU architectures and an unsupported architecture.
-        Expectation: Select the matching provider, propagate launch errors and reject unsupported devices before launch.
+    def test_native_launch_ignores_stale_thread_errors(self) -> None:
+        """Feature: Native utility launch error handling.
+        Description: Exercise clean launches, stale thread errors, provider failures and unsupported devices.
+        Expectation: Ignore stale errors, propagate provider exceptions and reject unsupported devices before launch.
         """
         with tempfile.TemporaryDirectory(prefix="hmc-native-utilities-") as directory:
             executable = _compile_native_utilities(Path(directory))
-            routes = product(((2201, 0), (2201, 17), (3510, 0), (3510, 17), (9999, 0)),
-                             ("route", "prepare", "bounded", "capacity", "capacity_ordered",
-                              "reduce", "ordered_sum", "expand", "packet"))
-            for (arch, status), operation in [*routes, ((3510, 0), "indexed"), ((3510, 17), "indexed")]:
-                with self.subTest(arch=arch, status=status, operation=operation):
-                    result = subprocess.run([str(executable), str(status), str(arch), operation],
-                                            check=False, capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+            operations = ("route", "prepare", "bounded", "capacity", "capacity_ordered",
+                          "reduce", "ordered_sum", "expand", "packet")
+            scenarios = ("clean", "stale", "throw")
+            for arch, operation in product((2201, 3510, 9999), operations + ("indexed",)):
+                if operation == "indexed" and arch != 3510:
+                    continue
+                for scenario in scenarios if arch != 9999 else ("clean",):
+                    with self.subTest(arch=arch, scenario=scenario, operation=operation):
+                        result = subprocess.run([str(executable), scenario, str(arch), operation],
+                                                check=False, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
